@@ -365,6 +365,12 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 
 			if mapping != nil {
+				if ctx.Err() != nil {
+					rCtx, rCancel := context.WithTimeout(context.Background(), time.Second)
+					_ = mapping.Release(rCtx)
+					rCancel()
+					return ctx.Err()
+				}
 				if applyVerifiedPortMapping(mapping, &probeRes.Endpoints) {
 					refreshMu.Lock()
 					activePortMapping = mapping
@@ -650,6 +656,12 @@ func (a *Agent) Run(ctx context.Context) error {
 				}
 				reprobe = bind.ProbeEndpointsWithEcho2(runCtx, probeTarget, echo2Target)
 				endpoints = reprobe.Endpoints
+				refreshMu.Lock()
+				pm := activePortMapping
+				refreshMu.Unlock()
+				if pm != nil {
+					applyVerifiedPortMapping(pm, &endpoints)
+				}
 			}
 
 			nextClient, dialErr := signaling.Dial(runCtx, a.cfg.ServerURL)
@@ -822,16 +834,27 @@ func applyVerifiedPortMapping(m *netstack.PortMapping, eps *protocol.Endpoints) 
 	return true
 }
 
-func renewPortMappingLoop(ctx context.Context, m *netstack.PortMapping) {
-	if m == nil || m.LeaseSeconds == 0 {
-		return
+func portMappingRenewInterval(leaseSeconds uint32) time.Duration {
+	if leaseSeconds == 0 {
+		return 0
 	}
-	interval := time.Duration(m.LeaseSeconds/2) * time.Second
-	if interval < 5*time.Minute {
-		interval = 5 * time.Minute
+	interval := time.Duration(leaseSeconds/2) * time.Second
+	if interval < 15*time.Second {
+		interval = 15 * time.Second
 	}
 	if interval > 25*time.Minute {
 		interval = 25 * time.Minute
+	}
+	return interval
+}
+
+func renewPortMappingLoop(ctx context.Context, m *netstack.PortMapping) {
+	if m == nil {
+		return
+	}
+	interval := portMappingRenewInterval(m.LeaseSeconds)
+	if interval <= 0 {
+		return
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

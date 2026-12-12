@@ -15,9 +15,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+type winProfileTask struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 var (
-	winProfileMu      sync.Mutex
-	winProfileCancels = make(map[string]context.CancelFunc)
+	winProfileMu    sync.Mutex
+	winProfileTasks = make(map[string]*winProfileTask)
 )
 
 func winFirewallRuleDisplayName(adapterName string) string {
@@ -64,14 +69,29 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 	// Cancel any prior background setup goroutine for this adapter name, then launch
 	// scoped Windows Firewall rule + NLA Private profile setup asynchronously.
 	profileCtx, cancel := context.WithCancel(context.Background())
-	winProfileMu.Lock()
-	if prev, ok := winProfileCancels[cfg.Name]; ok {
-		prev()
+	task := &winProfileTask{
+		cancel: cancel,
+		done:   make(chan struct{}),
 	}
-	winProfileCancels[cfg.Name] = cancel
+	winProfileMu.Lock()
+	prev := winProfileTasks[cfg.Name]
+	winProfileTasks[cfg.Name] = task
 	winProfileMu.Unlock()
+	if prev != nil {
+		prev.cancel()
+	}
 
-	go setupFirewallAndPrivateProfile(profileCtx, cfg.Name, subnetCIDR)
+	go func() {
+		defer func() {
+			winProfileMu.Lock()
+			if winProfileTasks[cfg.Name] == task {
+				delete(winProfileTasks, cfg.Name)
+			}
+			winProfileMu.Unlock()
+			close(task.done)
+		}()
+		setupFirewallAndPrivateProfile(profileCtx, cfg.Name, subnetCIDR)
+	}()
 
 	log.Printf("[netcfg/windows] configured adapter=%s ip=%s mask=%s mtu=%d metric=%d routes=%v",
 		cfg.Name, cfg.VirtualIP, mask, cfg.MTU, cfg.Metric, targetedBroadcastRoutes)
@@ -82,11 +102,17 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 // firewall rule; closing the Wintun handle destroys the virtual adapter itself with zero OS residue.
 func CleanupAdapter(name string) error {
 	winProfileMu.Lock()
-	if cancel, ok := winProfileCancels[name]; ok {
-		cancel()
-		delete(winProfileCancels, name)
-	}
+	task := winProfileTasks[name]
+	delete(winProfileTasks, name)
 	winProfileMu.Unlock()
+
+	if task != nil {
+		task.cancel()
+		select {
+		case <-task.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
 
 	for _, prefix := range targetedBroadcastRoutes {
 		_ = runNetsh("interface", "ipv4", "delete", "route", prefix, name, "store=active")

@@ -47,10 +47,16 @@ func isVirtualAdapterName(name string) bool {
 	if s == "" {
 		return false
 	}
-	for _, prefix := range []string{
-		"utun", "tun", "tap", "wg", "br-", "virbr", "zt", "cni", "flannel", "cali", "kube", "awdl", "llw", "bridge", "gif", "stf",
-	} {
-		if strings.HasPrefix(s, prefix) {
+	if !strings.ContainsAny(s, " \t") {
+		for _, prefix := range []string{
+			"utun", "tun", "tap", "wg", "br-", "virbr", "cni", "flannel", "cali", "kube", "awdl", "llw", "bridge", "gif", "stf",
+		} {
+			if strings.HasPrefix(s, prefix) {
+				return true
+			}
+		}
+		// ZeroTier Unix interfaces use zt* names without spaces; avoid matching ZTE USB NICs.
+		if strings.HasPrefix(s, "zt") && !strings.HasPrefix(s, "zte") {
 			return true
 		}
 	}

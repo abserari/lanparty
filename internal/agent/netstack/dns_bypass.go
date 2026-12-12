@@ -43,21 +43,67 @@ func resolveUDPAddrForUplink(ctx context.Context, network, target string, uplink
 		return &net.UDPAddr{IP: ip, Port: port}, nil
 	}
 
-	// First try system resolver. If it returns a real non-Fake-IP address, use it directly.
-	addr, sysErr := net.ResolveUDPAddr(network, target)
-	isFakeIP := addr != nil && (isProxyTUNIPv4(addr.IP) || isProxyTUNIPv6(addr.IP))
-	if sysErr == nil && addr != nil && !isFakeIP {
+	ipNet := "ip"
+	switch network {
+	case "udp4":
+		ipNet = "ip4"
+	case "udp6":
+		ipNet = "ip6"
+	}
+
+	// First try system resolver with context cancellation so slow/blackholed hostnames
+	// respect the caller's deadline. If it returns a real non-Fake-IP address, use it directly.
+	ips, sysErr := net.DefaultResolver.LookupIP(ctx, ipNet, host)
+	var (
+		addr      *net.UDPAddr
+		sawFakeIP bool
+	)
+	if sysErr == nil {
+		for _, ip := range ips {
+			switch ipNet {
+			case "ip4":
+				ip4 := ip.To4()
+				if ip4 == nil {
+					continue
+				}
+				if isProxyTUNIPv4(ip4) {
+					sawFakeIP = true
+					continue
+				}
+				addr = &net.UDPAddr{IP: ip4, Port: port}
+			case "ip6":
+				if ip.To4() != nil {
+					continue
+				}
+				if isProxyTUNIPv6(ip) {
+					sawFakeIP = true
+					continue
+				}
+				addr = &net.UDPAddr{IP: ip, Port: port}
+			default:
+				if isProxyTUNIPv4(ip) || isProxyTUNIPv6(ip) {
+					sawFakeIP = true
+					continue
+				}
+				addr = &net.UDPAddr{IP: ip, Port: port}
+			}
+			if addr != nil {
+				break
+			}
+		}
+	}
+	if addr != nil {
 		return addr, nil
 	}
 
 	// If a proxy TUN is active and we have a physical IPv4 uplink, query public DNS directly
 	// over the physical interface (bypassing Clash's `dns-hijack: any:53` and Fake-IP pool).
 	if uplink.HasProxyTUN() && uplink.V4IfIndex != 0 {
-		ipNet := "ip4"
-		if network == "udp6" {
-			ipNet = "ip6"
+		physNet := ipNet
+		if physNet == "ip" {
+			physNet = "ip4"
 		}
-		if ip, dErr := lookupIPViaPhysicalDNS(ctx, ipNet, host, uplink.V4IfIndex); dErr == nil && ip != nil {
+		if ip, dErr := lookupIPViaPhysicalDNS(ctx, physNet, host, uplink.V4IfIndex); dErr == nil && ip != nil {
 			return &net.UDPAddr{IP: ip, Port: port}, nil
 		}
 	}
@@ -65,10 +111,10 @@ func resolveUDPAddrForUplink(ctx context.Context, network, target string, uplink
 	if sysErr != nil {
 		return nil, sysErr
 	}
-	if isFakeIP {
+	if sawFakeIP {
 		return nil, errors.New("resolved only to proxy Fake-IP")
 	}
-	return addr, nil
+	return nil, errors.New("no matching IP address found")
 }
 
 func lookupIPViaPhysicalDNS(ctx context.Context, ipNetwork, host string, v4IfIndex uint32) (net.IP, error) {

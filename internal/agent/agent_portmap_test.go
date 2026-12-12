@@ -3,10 +3,30 @@ package agent
 import (
 	"net"
 	"testing"
+	"time"
 
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
+
+func TestPortMappingRenewInterval(t *testing.T) {
+	cases := []struct {
+		lease uint32
+		want  time.Duration
+	}{
+		{0, 0},
+		{10, 15 * time.Second},
+		{120, 60 * time.Second},
+		{300, 150 * time.Second},
+		{3600, 25 * time.Minute},
+		{86400, 25 * time.Minute},
+	}
+	for _, tc := range cases {
+		if got := portMappingRenewInterval(tc.lease); got != tc.want {
+			t.Errorf("portMappingRenewInterval(%d) = %s, want %s", tc.lease, got, tc.want)
+		}
+	}
+}
 
 func TestApplyVerifiedPortMappingCGNATAndDoubleNATGuard(t *testing.T) {
 	t.Run("public WAN matching Echo upgrades to NATPublic", func(t *testing.T) {

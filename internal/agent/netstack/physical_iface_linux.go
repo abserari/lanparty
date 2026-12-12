@@ -4,7 +4,7 @@ package netstack
 
 import (
 	"bufio"
-	"encoding/hex"
+	"encoding/binary"
 	"errors"
 	"net"
 	"os"
@@ -81,12 +81,13 @@ func linuxPhysicalDefaultGateway() (string, net.IP) {
 		if err != nil || flags&0x3 != 0x3 {
 			continue
 		}
-		gwBytes, err := hex.DecodeString(fields[2])
-		if err != nil || len(gwBytes) != 4 {
+		gwVal, err := strconv.ParseUint(fields[2], 16, 32)
+		if err != nil {
 			continue
 		}
-		// /proc/net/route stores IPv4 addresses in little-endian order on x86_64/arm64.
-		gw := net.IPv4(gwBytes[3], gwBytes[2], gwBytes[1], gwBytes[0])
+		var gwBytes [4]byte
+		binary.NativeEndian.PutUint32(gwBytes[:], uint32(gwVal))
+		gw := net.IPv4(gwBytes[0], gwBytes[1], gwBytes[2], gwBytes[3])
 		if gw.IsUnspecified() {
 			continue
 		}

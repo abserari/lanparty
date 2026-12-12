@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -22,6 +23,7 @@ const (
 	portMapDiscoveryBudget            = 1400 * time.Millisecond
 	portMapDescription                = "LANParty P2P"
 	upnpMaxDescBytes                  = 256 * 1024
+	upnpMaxCandidateLocations         = 4
 	natPMPPort                        = 5351
 )
 
@@ -189,6 +191,9 @@ func mapUDPPortNATPMP(ctx context.Context, gatewayIP, localIP net.IP, localPort 
 	if err != nil {
 		return nil, err
 	}
+	if !IsPublicIPv4(extIP) {
+		return nil, fmt.Errorf("NAT-PMP external IP %s is not public (CGNAT or double NAT)", extIP)
+	}
 
 	extPort, grantedLease, err := natPMPMapUDP(ctx, conn, gwAddr, localPort, localPort, leaseSec)
 	if err != nil {
@@ -250,6 +255,10 @@ func natPMPMapUDP(ctx context.Context, conn *net.UDPConn, gwAddr *net.UDPAddr, i
 	if err != nil {
 		return 0, 0, err
 	}
+	mappedIntPort := binary.BigEndian.Uint16(resp[8:10])
+	if mappedIntPort != intPort {
+		return 0, 0, fmt.Errorf("NAT-PMP internal port mismatch: got %d want %d", mappedIntPort, intPort)
+	}
 	mappedExtPort := binary.BigEndian.Uint16(resp[10:12])
 	grantedLease := binary.BigEndian.Uint32(resp[12:16])
 	if leaseSec > 0 && mappedExtPort == 0 {
@@ -259,6 +268,9 @@ func natPMPMapUDP(ctx context.Context, conn *net.UDPConn, gwAddr *net.UDPAddr, i
 }
 
 func natPMPRoundTrip(ctx context.Context, conn *net.UDPConn, gwAddr *net.UDPAddr, req []byte, wantLen int, wantOp byte) ([]byte, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
 	defer cancel()
 	deadline, _ := reqCtx.Deadline()
@@ -294,19 +306,36 @@ func natPMPRoundTrip(ctx context.Context, conn *net.UDPConn, gwAddr *net.UDPAddr
 // --- UPnP IGD (v1 / v2) ---
 
 func mapUDPPortUPnP(ctx context.Context, localIP net.IP, localPort uint16, uplink PhysicalUplink) (*PortMapping, error) {
-	location, err := discoverUPnPIGDLocation(ctx, localIP, uplink)
+	locations, err := discoverUPnPIGDLocations(ctx, localIP, uplink)
 	if err != nil {
 		return nil, err
 	}
-	return mapUDPPortUPnPAtLocation(ctx, location, localIP, localPort, portMapDefaultLeaseSeconds, false)
+	var lastErr error
+	for _, loc := range locations {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		m, mErr := mapUDPPortUPnPAtLocation(ctx, loc, localIP, localPort, portMapDefaultLeaseSeconds, uplink, false)
+		if mErr == nil {
+			return m, nil
+		}
+		lastErr = mErr
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no usable UPnP IGD gateway found")
+	}
+	return nil, lastErr
 }
 
-func discoverUPnPIGDLocation(ctx context.Context, localIP net.IP, uplink PhysicalUplink) (string, error) {
+func discoverUPnPIGDLocations(ctx context.Context, localIP net.IP, uplink PhysicalUplink) ([]string, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: localIP.To4(), Port: 0})
 	if err != nil {
 		conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 	defer conn.Close()
@@ -315,7 +344,7 @@ func discoverUPnPIGDLocation(ctx context.Context, localIP net.IP, uplink Physica
 		_ = bindUDPSocketToInterfaceV4(conn, uplink.V4IfIndex)
 	}
 
-	discCtx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
+	discCtx, cancel := context.WithTimeout(ctx, 550*time.Millisecond)
 	defer cancel()
 	deadline, _ := discCtx.Deadline()
 	_ = conn.SetDeadline(deadline)
@@ -335,32 +364,75 @@ func discoverUPnPIGDLocation(ctx context.Context, localIP net.IP, uplink Physica
 		_, _ = conn.WriteToUDP([]byte(msg), ssdpAddr)
 	}
 
-	var buf [2048]byte
-	for {
+	var (
+		igdLocs   []string
+		otherLocs []string
+		seen      = make(map[string]struct{}, upnpMaxCandidateLocations)
+		shortened bool
+		buf       [2048]byte
+	)
+	for len(seen) < upnpMaxCandidateLocations {
 		n, _, err := conn.ReadFromUDP(buf[:])
 		if err != nil {
-			return "", err
+			break
 		}
-		if loc := parseSSDPLocation(string(buf[:n])); loc != "" {
-			if isAllowedUPnPLocation(loc, false) {
-				return loc, nil
+		loc, isIGD := parseSSDPResponse(string(buf[:n]))
+		if loc == "" || !isAllowedUPnPLocation(loc, false) {
+			continue
+		}
+		if _, dup := seen[loc]; dup {
+			continue
+		}
+		seen[loc] = struct{}{}
+		if isIGD {
+			igdLocs = append(igdLocs, loc)
+			// Once an IGD responder replies, wait only briefly for any alternate IGD on the LAN.
+			if !shortened {
+				shortened = true
+				quickDeadline := time.Now().Add(100 * time.Millisecond)
+				if quickDeadline.Before(deadline) {
+					_ = conn.SetDeadline(quickDeadline)
+				}
 			}
+		} else {
+			otherLocs = append(otherLocs, loc)
 		}
 	}
+
+	out := append(igdLocs, otherLocs...)
+	if len(out) == 0 {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("no UPnP SSDP response received")
+	}
+	return out, nil
 }
 
-func parseSSDPLocation(resp string) string {
+func parseSSDPResponse(resp string) (location string, isIGD bool) {
 	for _, line := range strings.Split(resp, "\n") {
 		line = strings.TrimSpace(line)
 		idx := strings.IndexByte(line, ':')
 		if idx <= 0 {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(line[:idx]), "LOCATION") {
-			return strings.TrimSpace(line[idx+1:])
+		key := strings.TrimSpace(line[:idx])
+		val := strings.TrimSpace(line[idx+1:])
+		switch {
+		case strings.EqualFold(key, "LOCATION"):
+			if location == "" {
+				location = val
+			}
+		case strings.EqualFold(key, "ST"), strings.EqualFold(key, "USN"):
+			low := strings.ToLower(val)
+			if strings.Contains(low, "internetgatewaydevice") ||
+				strings.Contains(low, "wanipconnection") ||
+				strings.Contains(low, "wanpppconnection") {
+				isIGD = true
+			}
 		}
 	}
-	return ""
+	return location, isIGD
 }
 
 func isAllowedUPnPLocation(rawURL string, allowLoopback bool) bool {
@@ -379,11 +451,13 @@ func isAllowedUPnPLocation(rawURL string, allowLoopback bool) bool {
 	if allowLoopback && ip4.IsLoopback() {
 		return true
 	}
-	return ip4.IsPrivate() || ip4.IsLinkLocalUnicast()
+	// Strictly allow RFC 1918 private LAN IPs only (rejects public IPs and 169.254.x.x metadata endpoints).
+	return ip4.IsPrivate()
 }
 
 type upnpRootDesc struct {
-	Device upnpDevice `xml:"device"`
+	URLBase string     `xml:"URLBase"`
+	Device  upnpDevice `xml:"device"`
 }
 
 type upnpDevice struct {
@@ -415,17 +489,35 @@ func findIGDControlService(d upnpDevice) (serviceType, controlURL string, ok boo
 	return "", "", false
 }
 
-func mapUDPPortUPnPAtLocation(ctx context.Context, locationURL string, localIP net.IP, localPort uint16, leaseSec uint32, allowLoopback bool) (*PortMapping, error) {
-	if !isAllowedUPnPLocation(locationURL, allowLoopback) {
-		return nil, errors.New("disallowed UPnP location URL")
+func newUPnPHTTPClient(uplink PhysicalUplink, allowLoopback bool) *http.Client {
+	dialer := &net.Dialer{Timeout: 600 * time.Millisecond}
+	if !allowLoopback && uplink.V4ProxyTUN && uplink.V4IfIndex != 0 {
+		ifIdx := uplink.V4IfIndex
+		dialer.Control = func(_, _ string, rawConn syscall.RawConn) error {
+			return bindRawConnToInterfaceV4(rawConn, ifIdx)
+		}
 	}
-
-	httpClient := &http.Client{
-		Timeout: 800 * time.Millisecond,
+	tr := &http.Transport{
+		Proxy:                 nil, // Never route LAN UPnP router requests through HTTP_PROXY.
+		DialContext:           dialer.DialContext,
+		DisableKeepAlives:     true,
+		ResponseHeaderTimeout: 700 * time.Millisecond,
+	}
+	return &http.Client{
+		Timeout:   800 * time.Millisecond,
+		Transport: tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func mapUDPPortUPnPAtLocation(ctx context.Context, locationURL string, localIP net.IP, localPort uint16, leaseSec uint32, uplink PhysicalUplink, allowLoopback bool) (*PortMapping, error) {
+	if !isAllowedUPnPLocation(locationURL, allowLoopback) {
+		return nil, errors.New("disallowed UPnP location URL")
+	}
+
+	httpClient := newUPnPHTTPClient(uplink, allowLoopback)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, locationURL, nil)
 	if err != nil {
@@ -453,22 +545,32 @@ func mapUDPPortUPnPAtLocation(ctx context.Context, locationURL string, localIP n
 		return nil, errors.New("no WANIPConnection/WANPPPConnection service in IGD XML")
 	}
 
-	baseURL, err := url.Parse(locationURL)
+	locURL, err := url.Parse(locationURL)
 	if err != nil {
 		return nil, err
+	}
+	baseURL := locURL
+	if ub := strings.TrimSpace(desc.URLBase); ub != "" && isAllowedUPnPLocation(ub, allowLoopback) {
+		if parsedUB, ubErr := url.Parse(ub); ubErr == nil && parsedUB.Hostname() == locURL.Hostname() {
+			baseURL = parsedUB
+		}
 	}
 	ctrlRel, err := url.Parse(rawControlURL)
 	if err != nil {
 		return nil, err
 	}
-	controlURL := baseURL.ResolveReference(ctrlRel).String()
-	if !isAllowedUPnPLocation(controlURL, allowLoopback) {
+	resolvedCtrl := baseURL.ResolveReference(ctrlRel)
+	controlURL := resolvedCtrl.String()
+	if !isAllowedUPnPLocation(controlURL, allowLoopback) || resolvedCtrl.Hostname() != locURL.Hostname() {
 		return nil, errors.New("disallowed UPnP control URL")
 	}
 
 	extIP, err := upnpGetExternalIP(ctx, httpClient, controlURL, serviceType)
 	if err != nil {
 		return nil, err
+	}
+	if !IsPublicIPv4(extIP) {
+		return nil, fmt.Errorf("UPnP external IP %s is not public (CGNAT or double NAT)", extIP)
 	}
 
 	grantedLease := leaseSec

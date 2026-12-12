@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"sync"
 	"time"
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
@@ -156,18 +155,41 @@ func resolveSTUNTargetsParallel(ctx context.Context, servers []string, skipIP ne
 	resCtx, cancel := context.WithTimeout(ctx, stunResolveBudget)
 	defer cancel()
 
-	resolved := make([]*net.UDPAddr, len(servers))
-	var wg sync.WaitGroup
+	type lookupRes struct {
+		idx  int
+		addr *net.UDPAddr
+	}
+	ch := make(chan lookupRes, len(servers))
 	for i, srv := range servers {
-		wg.Add(1)
 		go func(idx int, target string) {
-			defer wg.Done()
+			var resolved *net.UDPAddr
 			if addr, err := resolveUDPAddrForUplink(resCtx, "udp4", target, uplink); err == nil && addr != nil && addr.IP != nil {
-				resolved[idx] = addr
+				resolved = addr
 			}
+			ch <- lookupRes{idx: idx, addr: resolved}
 		}(i, srv)
 	}
-	wg.Wait()
+
+	resolved := make([]*net.UDPAddr, len(servers))
+	pending := len(servers)
+	for pending > 0 {
+		select {
+		case r := <-ch:
+			resolved[r.idx] = r.addr
+			pending--
+		case <-resCtx.Done():
+			pending = 0
+		}
+	}
+drain:
+	for {
+		select {
+		case r := <-ch:
+			resolved[r.idx] = r.addr
+		default:
+			break drain
+		}
+	}
 
 	out := make([]*net.UDPAddr, 0, len(servers))
 	seenIPs := make(map[string]struct{}, len(servers))
