@@ -31,6 +31,7 @@ var wsUpgrader = websocket.Upgrader{
 
 type wsClient struct {
 	conn      *websocket.Conn
+	sendMu    sync.Mutex
 	sendCh    chan []byte
 	doneCh    chan struct{}
 	closeOnce sync.Once
@@ -70,6 +71,13 @@ func (c *wsClient) send(msgType protocol.MessageType, payload any) error {
 }
 
 func (c *wsClient) sendRaw(data []byte) error {
+	c.sendMu.Lock()
+	err := c.sendRawLocked(data)
+	c.sendMu.Unlock()
+	return err
+}
+
+func (c *wsClient) sendRawLocked(data []byte) error {
 	select {
 	case <-c.doneCh:
 		return errors.New("websocket client closed")
@@ -416,14 +424,13 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	// Enqueue room_joined before registering into the hub so no concurrent
-	// room_roster / peer_sync broadcast can overtake room_joined on the wire.
-	if sendErr := client.sendRaw(joinedFrame); sendErr != nil {
-		log.Printf("[signaling] failed to send room_joined: %v", sendErr)
-		s.cleanupClient(client, !resumed)
-		return
-	}
+	// Register into the hub and enqueue room_joined atomically under client.sendMu so:
+	// 1. Any client that receives room_joined is guaranteed to already be visible in hub.
+	// 2. No concurrent room_roster / peer_sync broadcast can overtake room_joined in sendCh.
+	client.sendMu.Lock()
 	replaced := s.hub.register(req.RoomCode, member.RoomID, member.PeerID, member.Role, client)
+	sendErr := client.sendRawLocked(joinedFrame)
+	client.sendMu.Unlock()
 
 	if replaced != nil {
 		replaced.mu.Lock()
@@ -435,6 +442,12 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		}
 		replaced.mu.Unlock()
 		replaced.close()
+	}
+
+	if sendErr != nil {
+		log.Printf("[signaling] failed to send room_joined: %v", sendErr)
+		s.cleanupClient(client, !resumed)
+		return
 	}
 
 	// Coordinate simultaneous UDP hole punching (LAN / IPv6 4-over-6 / IPv4 NAT + Symmetric NAT strategies)

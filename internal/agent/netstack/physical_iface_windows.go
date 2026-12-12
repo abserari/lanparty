@@ -103,6 +103,7 @@ func DetectPhysicalUplink() PhysicalUplink {
 				uplink.V4IfIndex = ad.ifIndex
 				uplink.V4IfName = ad.friendlyName
 				uplink.V4IP = ad.bestV4
+				uplink.V4Gateway = ad.v4Gateway
 			}
 		}
 
@@ -137,6 +138,7 @@ type winAdapterSummary struct {
 	friendlyName string
 	description  string
 	hasV4Gateway bool
+	v4Gateway    net.IP
 	hasV6Gateway bool
 	hasProxyAddr bool
 	allIPs       []net.IP
@@ -209,8 +211,11 @@ func listWindowsAdapters() ([]winAdapterSummary, error) {
 			if ip == nil {
 				continue
 			}
-			if ip.To4() != nil {
+			if ip4 := ip.To4(); ip4 != nil {
 				sum.hasV4Gateway = true
+				if sum.v4Gateway == nil && !ip4.IsUnspecified() {
+					sum.v4Gateway = append(net.IP(nil), ip4...)
+				}
 			} else {
 				sum.hasV6Gateway = true
 			}

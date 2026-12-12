@@ -227,6 +227,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	var currentRelayTarget string
 	var currentEcho2Target string
 	var currentRelayToken uint64
+	var activePortMapping *netstack.PortMapping
 
 	triggerEndpointRefresh := func(reason string) {
 		if a.cfg.DisableDirect {
@@ -265,6 +266,12 @@ func (a *Agent) Run(ctx context.Context) error {
 			if runCtx.Err() != nil {
 				return
 			}
+			refreshMu.Lock()
+			pm := activePortMapping
+			refreshMu.Unlock()
+			if pm != nil {
+				applyVerifiedPortMapping(pm, &res.Endpoints)
+			}
 			if res.BestRelay != nil && relayToken != 0 {
 				_ = bind.SetRelay(res.BestRelay, relayToken)
 			}
@@ -302,16 +309,83 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.onBindReady(bind)
 	}
 
+	defer func() {
+		refreshMu.Lock()
+		pm := activePortMapping
+		activePortMapping = nil
+		refreshMu.Unlock()
+		if pm != nil {
+			rCtx, rCancel := context.WithTimeout(context.Background(), time.Second)
+			_ = pm.Release(rCtx)
+			rCancel()
+		}
+	}()
+
 	// Discover local LAN + reflexive public IPv4/IPv6 endpoints, dual-port NAT type,
-	// and optimal dual-stack relay on the exact same UDP sockets before join_room.
+	// optional router UPnP/NAT-PMP port mapping, and optimal dual-stack relay before join_room.
 	var probeRes netstack.ProbeResult
 	var probeTarget string
 	var echo2Target string
 	if !a.cfg.DisableDirect {
+		var (
+			portMapCh     chan *netstack.PortMapping
+			portMapCancel context.CancelFunc
+		)
+		if !isLoopbackEndpointConfig(a.cfg) && mux.V4LocalAddr() != nil && mux.V4LocalAddr().Port > 0 {
+			var pmCtx context.Context
+			pmCtx, portMapCancel = context.WithCancel(runCtx)
+			defer portMapCancel()
+			portMapCh = make(chan *netstack.PortMapping, 1)
+			localPort := uint16(mux.V4LocalAddr().Port)
+			go func() {
+				m, _ := netstack.MapUDPPort(pmCtx, localPort, uplink)
+				portMapCh <- m
+			}()
+		}
+
 		targets, _ := resolveProbeTargets(ctx, a.cfg)
 		probeTarget = targets.RelayAddr
 		echo2Target = targets.Echo2Addr
 		probeRes = bind.ProbeEndpointsWithEcho2(ctx, probeTarget, echo2Target)
+
+		if portMapCh != nil {
+			var mapping *netstack.PortMapping
+			grace := time.NewTimer(350 * time.Millisecond)
+			select {
+			case mapping = <-portMapCh:
+				grace.Stop()
+				portMapCancel()
+			case <-grace.C:
+				portMapCancel()
+				mapping = <-portMapCh
+			case <-ctx.Done():
+				grace.Stop()
+				portMapCancel()
+				mapping = <-portMapCh
+			}
+
+			if mapping != nil {
+				if applyVerifiedPortMapping(mapping, &probeRes.Endpoints) {
+					refreshMu.Lock()
+					activePortMapping = mapping
+					refreshMu.Unlock()
+					log.Printf("[portmap] %s mapped UDP %d -> %s (NAT upgraded to public)",
+						mapping.Protocol, mapping.InternalPort, mapping.ExternalAddr())
+					a.emitLog("net", "路由器 %s 自动端口映射成功：%s（已升级为直连）",
+						mapping.Protocol, mapping.ExternalAddr())
+					if mapping.LeaseSeconds > 0 {
+						go renewPortMappingLoop(runCtx, mapping)
+					}
+				} else {
+					log.Printf("[portmap] ignoring %s mapping %s (non-public WAN or double NAT vs echo %q)",
+						mapping.Protocol, mapping.ExternalAddr(), probeRes.Endpoints.V4)
+					rCtx, rCancel := context.WithTimeout(context.Background(), time.Second)
+					_ = mapping.Release(rCtx)
+					rCancel()
+				}
+			}
+		}
+
 		log.Printf("[probe] discovered endpoints lan=%q v6=%q v4=%q nat=%s stride=%d relay=%v",
 			probeRes.Endpoints.LAN, probeRes.Endpoints.V6, probeRes.Endpoints.V4,
 			probeRes.Endpoints.NATType, probeRes.Endpoints.PortStride, probeRes.BestRelay)
@@ -727,4 +801,50 @@ func applyPeer(engine tunnel.Engine, localRole protocol.Role, subnetCIDR string,
 		AllowedIPs:          allowed,
 		PersistentKeepalive: keepalive,
 	})
+}
+
+// applyVerifiedPortMapping upgrades endpoints.V4 to NATPublic using a router UPnP/NAT-PMP
+// port mapping only when the router's external IP is genuinely public and does not conflict
+// with the Echo-observed public IPv4 (protecting against CGNAT and double-NAT false positives).
+func applyVerifiedPortMapping(m *netstack.PortMapping, eps *protocol.Endpoints) bool {
+	if m == nil || eps == nil || m.ExternalPort == 0 || !netstack.IsPublicIPv4(m.ExternalIP) {
+		return false
+	}
+	if eps.V4 != "" {
+		obs, err := netstack.ParseUDPAddr(eps.V4)
+		if err != nil || obs.IP == nil || !obs.IP.Equal(m.ExternalIP) {
+			return false
+		}
+	}
+	eps.V4 = m.ExternalAddr()
+	eps.NATType = protocol.NATPublic
+	eps.PortStride = 0
+	return true
+}
+
+func renewPortMappingLoop(ctx context.Context, m *netstack.PortMapping) {
+	if m == nil || m.LeaseSeconds == 0 {
+		return
+	}
+	interval := time.Duration(m.LeaseSeconds/2) * time.Second
+	if interval < 5*time.Minute {
+		interval = 5 * time.Minute
+	}
+	if interval > 25*time.Minute {
+		interval = 25 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			if err := m.Renew(rCtx); err != nil {
+				log.Printf("[portmap] %s lease renewal failed: %v", m.Protocol, err)
+			}
+			cancel()
+		}
+	}
 }

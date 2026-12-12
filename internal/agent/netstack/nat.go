@@ -186,19 +186,23 @@ func ProbeLocalIPv4NATWithSTUN(ctx context.Context, uplink PhysicalUplink) (prot
 		}
 	}
 
+	targets := resolveSTUNTargetsParallel(ctx, defaultFallbackSTUNServers, nil, uplink)
 	var first netip.AddrPort
 	var firstServerIP net.IP
-	for _, srv := range defaultFallbackSTUNServers {
+	for _, target := range targets {
 		if ctx.Err() != nil {
 			return protocol.NATUnknown, 0, netip.AddrPort{}
 		}
-		ap, srvIP, err := probeSTUNOnConn(ctx, conn, srv, firstServerIP, uplink)
+		if firstServerIP != nil && target.IP.Equal(firstServerIP) {
+			continue
+		}
+		ap, err := probeSTUNAddrOnConn(ctx, conn, target, stunPerServerTimeout)
 		if err != nil || !ap.IsValid() || !ap.Addr().Is4() {
 			continue
 		}
 		if !first.IsValid() {
 			first = ap
-			firstServerIP = srvIP
+			firstServerIP = target.IP
 			obs1 := &net.UDPAddr{IP: net.IP(ap.Addr().AsSlice()), Port: int(ap.Port())}
 			if IsDirectPublicIPv4(net.IP(local.Addr().AsSlice()), local.Port(), obs1) {
 				return protocol.NATPublic, 0, ap

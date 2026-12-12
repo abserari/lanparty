@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
@@ -139,6 +140,54 @@ func decodeSTUNAddrAttr(val []byte, xor bool, cookieAndTxID []byte) (netip.AddrP
 	}
 }
 
+const (
+	stunResolveBudget    = 450 * time.Millisecond
+	stunPerServerTimeout = 380 * time.Millisecond
+)
+
+// resolveSTUNTargetsParallel resolves fallback STUN server hostnames concurrently
+// (bounded by stunResolveBudget) while preserving priority order and deduplicating IPs.
+// Separating DNS lookup from packet transmission avoids multi-second serial stalls
+// without spraying simultaneous probes that would distort Sequential Symmetric NAT stride.
+func resolveSTUNTargetsParallel(ctx context.Context, servers []string, skipIP net.IP, uplink PhysicalUplink) []*net.UDPAddr {
+	if len(servers) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	resCtx, cancel := context.WithTimeout(ctx, stunResolveBudget)
+	defer cancel()
+
+	resolved := make([]*net.UDPAddr, len(servers))
+	var wg sync.WaitGroup
+	for i, srv := range servers {
+		wg.Add(1)
+		go func(idx int, target string) {
+			defer wg.Done()
+			if addr, err := resolveUDPAddrForUplink(resCtx, "udp4", target, uplink); err == nil && addr != nil && addr.IP != nil {
+				resolved[idx] = addr
+			}
+		}(i, srv)
+	}
+	wg.Wait()
+
+	out := make([]*net.UDPAddr, 0, len(servers))
+	seenIPs := make(map[string]struct{}, len(servers))
+	for _, addr := range resolved {
+		if addr == nil || addr.IP == nil {
+			continue
+		}
+		if skipIP != nil && addr.IP.Equal(skipIP) {
+			continue
+		}
+		key := addr.IP.String()
+		if _, dup := seenIPs[key]; dup {
+			continue
+		}
+		seenIPs[key] = struct{}{}
+		out = append(out, addr)
+	}
+	return out
+}
+
 // probeSTUNOnConn sends a single RFC 5389 STUN Binding Request from an existing udp4 socket
 // to resolve our reflexive public IPv4:port as seen by a distinct internet endpoint.
 func probeSTUNOnConn(ctx context.Context, conn *net.UDPConn, server string, skipIP net.IP, uplink PhysicalUplink) (netip.AddrPort, net.IP, error) {
@@ -149,8 +198,18 @@ func probeSTUNOnConn(ctx context.Context, conn *net.UDPConn, server string, skip
 	if target.IP == nil || (skipIP != nil && target.IP.Equal(skipIP)) {
 		return netip.AddrPort{}, nil, errors.New("invalid or duplicate stun target")
 	}
+	ap, err := probeSTUNAddrOnConn(ctx, conn, target, 700*time.Millisecond)
+	if err != nil {
+		return netip.AddrPort{}, nil, err
+	}
+	return ap, target.IP, nil
+}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
+func probeSTUNAddrOnConn(ctx context.Context, conn *net.UDPConn, target *net.UDPAddr, timeout time.Duration) (netip.AddrPort, error) {
+	if target == nil || target.IP == nil {
+		return netip.AddrPort{}, errors.New("invalid stun target")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	deadline, _ := probeCtx.Deadline()
 	_ = conn.SetDeadline(deadline)
@@ -159,14 +218,17 @@ func probeSTUNOnConn(ctx context.Context, conn *net.UDPConn, server string, skip
 
 	req, txID := buildSTUNBindingRequest()
 	if _, err := conn.WriteToUDP(req, target); err != nil {
-		return netip.AddrPort{}, nil, err
+		return netip.AddrPort{}, err
 	}
 
 	var buf [512]byte
 	for {
-		n, _, err := conn.ReadFromUDP(buf[:])
+		n, src, err := conn.ReadFromUDP(buf[:])
 		if err != nil {
-			return netip.AddrPort{}, nil, err
+			return netip.AddrPort{}, err
+		}
+		if !sameUDPAddr(src, target) {
+			continue
 		}
 		if protocol.ClassifyPacket(buf[:n]) != protocol.PacketSTUN {
 			continue
@@ -175,17 +237,19 @@ func probeSTUNOnConn(ctx context.Context, conn *net.UDPConn, server string, skip
 		if err != nil || !ap.Addr().Is4() {
 			continue
 		}
-		return ap, target.IP, nil
+		return ap, nil
 	}
 }
 
-// probeFallbackSTUNOnConn tries each fallback STUN server on conn until one replies with a valid IPv4 mapping.
+// probeFallbackSTUNOnConn pre-resolves fallback STUN servers in parallel and probes
+// them in priority order until one replies with a valid IPv4 mapping.
 func probeFallbackSTUNOnConn(ctx context.Context, conn *net.UDPConn, skipIP net.IP, uplink PhysicalUplink) (netip.AddrPort, bool) {
-	for _, srv := range defaultFallbackSTUNServers {
+	targets := resolveSTUNTargetsParallel(ctx, defaultFallbackSTUNServers, skipIP, uplink)
+	for _, target := range targets {
 		if ctx.Err() != nil {
 			return netip.AddrPort{}, false
 		}
-		if ap, _, err := probeSTUNOnConn(ctx, conn, srv, skipIP, uplink); err == nil && ap.IsValid() && ap.Addr().Is4() {
+		if ap, err := probeSTUNAddrOnConn(ctx, conn, target, stunPerServerTimeout); err == nil && ap.IsValid() && ap.Addr().Is4() {
 			return ap, true
 		}
 	}
