@@ -84,3 +84,33 @@
 - **双栈中继择优与动态端点刷新**：启动及重连时并发测量 IPv4/IPv6 Echo RTT 自动优选最健康中继；直连回落至中继后自动触发 `endpoints_update` 重新打洞自愈。
 - **中继防滥用与可观测性**：单会话令牌桶限流（`-relay-max-pps` / `-relay-max-bytes-per-sec`），并提供鉴权指标接口 `GET /api/stats`。
 
+---
+
+## 5. 开黑语音、房间文件互传与 P0 语音 QoS
+
+> 完整协议状态机与安全细节见 [docs/voice-and-transfer-design.md](voice-and-transfer-design.md)。
+
+### 5.1 双模 SFU 开黑语音（`Host SFU ↔ VPS SFU` + 端到端加密）
+
+- **控制面与语音面解耦**：在 `pkg/protocol/udp.go` 现有 `0xFE` 魔数下复用主 UDP 端口新增 `FrameVoiceData(0x20)` 与 `FrameVoicePing/Pong(0x21/0x22)`，不增加额外防火墙端口。大厅语音频道（`lobby:*`）无需创建 TUN 或管理员权限即可直接通过独立 `DualStackMux` 连麦。
+- **双模自动容灾与防抖恢复**：
+  - 房内正常优先使用房主虚拟局域网 **`Host SFU`**（默认 `10.10.0.1:48100`，零 VPS 流量，Host SFU 严格校验虚拟 IP 并清零 `SessionToken` 字节位）；
+  - 当房主心跳超时（`> 1.5s`）、房主弱网（RTT `> 220ms` 或丢包 `> 10%` 持续 `5s`）、房主离线或强制开启中转时，自动无感切换至 **`VPS SFU`**（独立宽松令牌桶 `-voice-max-pps` / `-voice-max-bytes-per-sec`，强制覆写 `SenderPeerID` 防伪造）；房主恢复直连需满足 `10s` 稳定滞后窗口才切回，防止反复抖动；
+  - 房主永久关房时，服务端为原房成员签发 `SurvivalToken` 并保留语音保活宽限期，即使加密房间也可通过独立 WebSocket 不断麦续聊。
+- **零信任端到端加密（`pkg/roomcrypto`）**：由频道 `KeyCoordinator`（房主在线时为房主，离线时按最小在线 `PeerID` 自动接管）生成 32 字节 `Epoch` 密钥，经 `X25519 + HKDF-SHA256 + ChaCha20-Poly1305` 密封分发；语音帧以 `26B AAD`（绑定 `ChannelID || SenderPeerID || Epoch || Seq || Timestamp || Flags`）认证加密，成员离开自动轮换 `Epoch`，VPS 与 Host SFU 均无法解密音频。
+- **四态显式路径徽标**：前端常驻语音条实时呈现 `🟢 房主网络 (LAN)`、`🟢 房主网络 (P2P)`、`🟡 房主网络 (经中继)`、`🟠 VPS 中转` 及切换原因 Toast，杜绝静默切流。
+
+### 5.2 双模式文件互传与按需 `/32` 临时直连（`On-demand Shortcut`）
+
+- **统一传输引擎（`internal/agent/transfer`）**：传输 HTTP 服务仅绑定本地虚拟网卡 IP（天然继承 WireGuard 端到端加密），服务端在转发 `transfer_ready` / `shelf_pull_grant` 时强制覆写发送方真实 `VirtualIP`，接收方二次校验 `10.10.0.0/24` 子网，彻底阻断 SSRF。
+- **双模式交互**：
+  - **点对点定向发送（Direct Push）**：`transfer_offer -> transfer_accept -> transfer_ready -> 拉取 -> transfer_done`（收到 `transfer_done` 后发送方状态准确收敛为完成并立即吊销一次性授权令牌）；
+  - **房间共享架（Room Shared Shelf）**：分享者仅向服务端同步轻量目录元数据（支持「仅房主上架」与「拉取需确认」），文件零上传至 VPS；
+  - **混合高效传输与增量同步**：小文件（`< ChunkSize`）走 `POST /v1/bundle` 的 `LPB1` 连续流（可选 gzip 压缩）消除逐文件 RTT；大文件走并发 `/v1/chunk` 配合 `.lp-part`/`.lp-state` 原子断点续传；按 SHA-256 清单跳过本地未变分块，实现 Mod 包秒级增量同步。
+- **按需临时直连（`internal/agent/shortcut`）与零中继护栏**：非房主间传输 `>= 20 MiB` 时通过 `shortcut_request` 触发双方同时打洞；**先在 `MagicBind` 启用 `SetPeerNoRelay(peerID, true)` 并探通直连，确认直连后才向 WireGuard 增量挂载 `/32` Peer**；若打洞失败或中途直连失效，立即卸载 `/32` 透明回退房主转发并收紧限速，绝不让大文件误入 VPS 中继，传输空闲 `60s` 后自动卸载回收。
+
+### 5.3 `InterceptTUN` P0 语音绝对优先 QoS
+
+`InterceptTUN`（`internal/agent/tunnel/intercept_tun.go`）在送往 `wireguard-go` 前设立 `toWGHigh`（P0 优先队列）与 `toWG`（常规队列），通过 `SetVoicePriorityPort` 动态识别 Host SFU 语音 UDP 端口与内置隧道测速 ICMP 探测包，确保高优先级队列严格先于大文件 TCP 批量流量出队，结合传输层「游戏保护」路径感知限速（LAN 不限速 / P2P 默认 `8 MB/s` / 房主转发 `4 MB/s` / VPS 中继硬顶 `1 MB/s`），保障满速传包时语音与游戏低抖动不卡顿。
+
+

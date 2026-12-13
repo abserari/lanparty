@@ -47,6 +47,30 @@
       </div>
 
       <div class="sidebar-footer">
+        <!-- Persistent KOOK-style Voice Dock (works in Lobby & Active Room) -->
+        <div id="voiceDockCard" class="voice-dock-card">
+          <div class="voice-dock-top">
+            <span class="voice-dock-title">
+              <span id="voiceDockDot" class="dot"></span>
+              <span id="voiceDockChannel">未加入语音</span>
+            </span>
+            <button id="voiceLeaveBtn" class="btn btn-danger btn-xs" type="button" hidden>断麦</button>
+          </div>
+          <div class="voice-route-row">
+            <span id="voiceRouteBadge" class="voice-badge disconnected" title="语音传输网络状态">未连接语音</span>
+            <span id="voiceRouteRTT" class="mono muted voice-rtt"></span>
+          </div>
+          <div id="voiceRouteDetail" class="voice-dock-detail">不进游戏也能在大厅开麦 · 房主掉线自动切 VPS 不断麦</div>
+          <div id="voiceMicMeterWrap" class="voice-meter-bar" hidden>
+            <div id="voiceMicMeterFill" class="voice-meter-fill"></div>
+          </div>
+          <div class="voice-dock-controls">
+            <button id="voiceMuteBtn" class="btn btn-xs" type="button" title="闭麦 / 开麦">🎙️ 开麦</button>
+            <button id="voiceDeafenBtn" class="btn btn-xs" type="button" title="闭耳 / 恢复收听">🎧 收听</button>
+            <button id="voiceSettingsBtn" class="btn btn-xs" type="button" title="语音与降噪设置">⚙️ 设置</button>
+          </div>
+        </div>
+
         <div class="dock-card">
           <div class="dock-row">
             <span class="dock-title">
@@ -152,6 +176,25 @@
             </div>
           </div>
 
+          <!-- Pre-Game Lobby Voice Channels ("不进游戏也能聊") -->
+          <section class="panel" id="lobbyVoicePanel">
+            <div class="panel-header">
+              <div class="panel-title">
+                <h3>开黑语音频道</h3>
+                <span class="panel-kicker">不进游戏也能聊 · 无需管理员权限 · 端到端加密</span>
+              </div>
+              <div class="panel-actions">
+                <input id="newVoiceRoomTitle" placeholder="自定义语音房名（可选）" style="width: 195px;">
+                <button id="createLobbyVoiceBtn" class="btn btn-sm btn-primary" type="button">+ 新建语音房</button>
+                <button id="refreshVoiceChannelsBtn" class="btn btn-sm" type="button">刷新</button>
+              </div>
+            </div>
+            <div id="lobbyVoiceGrid" class="voice-channels-grid">
+              <div class="muted" style="font-size:12px;">连接信令服务器后自动加载语音频道...</div>
+            </div>
+            <div id="lobbyVoiceActiveMembers" class="voice-active-members" hidden></div>
+          </section>
+
           <!-- Live Room Directory + Inline Create Room -->
           <section class="panel" id="lobbyPanel">
             <div class="panel-header">
@@ -209,9 +252,10 @@
               <span id="statusPeerID" class="metric-sub">Peer -</span>
             </div>
             <div class="metric-cell">
-              <span class="metric-label">信令链路</span>
-              <span id="statusSignaling" class="metric-value">STANDBY</span>
+              <span class="metric-label">房间语音 <button id="roomVoiceToggleBtn" class="copy-mini accent" type="button">加入语音</button></span>
+              <span id="roomVoiceSummary" class="metric-value">未入麦</span>
               <span id="statusMessage" class="metric-sub">未连接</span>
+              <span id="statusSignaling" hidden>STANDBY</span>
             </div>
           </div>
 
@@ -222,7 +266,7 @@
                 <div class="panel-title">
                   <h3>虚拟局域网拓扑</h3>
                 </div>
-                <span class="panel-kicker">HUB-AND-SPOKE</span>
+                <span class="panel-kicker">HUB + SHORTCUT</span>
               </div>
               <div class="topo-stage">
                 <svg id="topologySvg" class="topo-svg" viewBox="0 0 320 210" role="img" aria-label="星型网络拓扑图"></svg>
@@ -230,6 +274,7 @@
                   <span class="legend-item"><span class="legend-line lan"></span>LAN</span>
                   <span class="legend-item"><span class="legend-line v6"></span>IPv6 4o6</span>
                   <span class="legend-item"><span class="legend-line v4"></span>IPv4 NAT</span>
+                  <span class="legend-item"><span class="legend-line shortcut"></span>临时直连</span>
                   <span class="legend-item"><span class="legend-line relay"></span>VPS 中继</span>
                 </div>
               </div>
@@ -238,7 +283,7 @@
             <section class="panel">
               <div class="panel-header">
                 <div class="panel-title">
-                  <h3>房间成员与链路质量</h3>
+                  <h3>房间成员 · 语音调音与链路</h3>
                   <span id="trafficSummary" class="panel-kicker"></span>
                 </div>
                 <span id="memberSummary" class="panel-kicker">0 ONLINE</span>
@@ -246,7 +291,7 @@
               <div class="table-wrap">
                 <table>
                   <thead>
-                    <tr><th>玩家</th><th>虚拟 IP</th><th>网络类型</th><th>状态</th><th>传输路径</th><th>延迟 / 抖动</th><th>流量 · 测速</th></tr>
+                    <tr><th>玩家 · 语音音量</th><th>虚拟 IP</th><th>网络类型</th><th>状态</th><th>传输路径</th><th>延迟 / 抖动</th><th>操作</th></tr>
                   </thead>
                   <tbody id="membersBody">
                     <tr><td colspan="7" class="muted">正在同步房间成员与传输路径...</td></tr>
@@ -255,6 +300,44 @@
               </div>
             </section>
           </div>
+
+          <!-- Tightly Integrated Room Shared Shelf & Transfer Queue Workbench -->
+          <section class="panel" id="roomCollabPanel">
+            <div class="panel-header collab-head">
+              <div class="collab-tabs">
+                <button id="tabShelfBtn" class="collab-tab active" type="button">📦 房间共享架 <span id="shelfCountBadge" class="nav-count">0</span></button>
+                <button id="tabTransfersBtn" class="collab-tab" type="button">⚡ 传输队列 <span id="transferCountBadge" class="nav-count">0</span></button>
+              </div>
+              <div class="panel-actions collab-actions">
+                <label class="inline-check" title="开启后大文件传输自动保守限速，避免影响局域网游戏延迟与语音">
+                  <input id="transferGameProtect" type="checkbox" checked>
+                  <span>游戏保护限速</span>
+                </label>
+                <input id="transferSpeedLimit" class="mono-input" type="number" min="0" step="1" placeholder="MB/s(默认)" style="width: 96px;" title="自定义限速 MB/s，留空或 0 按路径默认策略">
+                <label id="shelfHostOnlyWrap" class="inline-check" hidden>
+                  <input id="shelfHostOnlyToggle" type="checkbox">
+                  <span>仅房主上架</span>
+                </label>
+                <button id="openPublishShelfBtn" class="btn btn-primary btn-sm" type="button">+ 上架游戏 / 文件</button>
+              </div>
+            </div>
+
+            <div id="shelfTabBody" class="collab-body">
+              <div id="shelfList" class="shelf-grid">
+                <div class="muted" style="font-size:12px;">共享架暂无内容。房主或成员可将游戏本体、Mod 整合包、联机存档上架，全房成员按需直连下载或增量同步，零公网存储。</div>
+              </div>
+            </div>
+
+            <div id="transfersTabBody" class="collab-body" hidden>
+              <div class="transfer-toolbar">
+                <span id="transferQueueSummary" class="muted">实时传输队列 · 支持按需临时直连与断点续传</span>
+                <button id="clearCompletedTransfersBtn" class="btn btn-xs" type="button" disabled>清理已完成</button>
+              </div>
+              <div id="transferList" class="transfer-list">
+                <div class="muted" style="font-size:12px;">暂无进行中或历史传输任务。可在成员列表点击「发文件 / 发文件夹」或从「房间共享架」下载。</div>
+              </div>
+            </div>
+          </section>
         </div>
 
         <!-- Collapsible Terminal Event Stream (compact in lobby, expanded in room) -->
@@ -527,7 +610,183 @@
     </div>
   </div>
 
+  <!-- KOOK-style Voice Settings Modal -->
+  <div id="voiceSettingsModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="voiceSettingsTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="voiceSettingsTitle">语音与降噪设置</h3>
+          <span class="panel-kicker">OPUS / PCM · AEC · 降噪 · 双模 SFU 路由</span>
+        </div>
+        <button id="closeVoiceSettings" class="btn btn-sm" type="button">关闭</button>
+      </div>
+
+      <div class="voice-route-banner" id="voiceModalRouteBanner">
+        <span id="voiceModalRouteBadge" class="voice-badge disconnected">未连接语音</span>
+        <span id="voiceModalRouteDesc" class="muted" style="font-size:12px;">可在大厅直接开麦，或进入游戏房后自动优选房主直连</span>
+      </div>
+
+      <div class="form-grid two">
+        <div class="field">
+          <label for="voiceInputDevice">输入设备（麦克风）</label>
+          <select id="voiceInputDevice"><option value="">系统默认麦克风</option></select>
+        </div>
+        <div class="field">
+          <label for="voiceOutputDevice">输出设备（耳机 / 扬声器）</label>
+          <select id="voiceOutputDevice"><option value="">系统默认输出</option></select>
+        </div>
+        <div class="field">
+          <label for="voiceInputMode">收音模式</label>
+          <select id="voiceInputMode">
+            <option value="vad">自由麦（VAD 自动人声检测）</option>
+            <option value="ptt">按键说话（PTT 全局热键）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="voicePTTHotkey">按键说话热键（Windows 支持游戏内全局生效）</label>
+          <select id="voicePTTHotkey">
+            <option value="V">V 键</option>
+            <option value="Alt">Alt 键</option>
+            <option value="CapsLock">CapsLock 键</option>
+            <option value="F2">F2 键</option>
+            <option value="Mouse4">鼠标侧键 1 (Mouse4)</option>
+            <option value="Mouse5">鼠标侧键 2 (Mouse5)</option>
+            <option value="Backquote">` 波浪键</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="voiceVADThreshold">自由麦灵敏度阈值（实时音量电平）<span id="voiceVADVal" class="mono muted" style="margin-left:8px;">2.5%</span></label>
+        <div class="vad-meter-wrap">
+          <div id="voiceSettingsMeterFill" class="vad-meter-fill"></div>
+          <div id="voiceSettingsThresholdMark" class="vad-threshold-mark" style="left: 12%;"></div>
+        </div>
+        <input id="voiceVADThreshold" type="range" min="0.005" max="0.2" step="0.005" value="0.025">
+      </div>
+
+      <div class="voice-toggles-grid">
+        <label class="switch-row compact">
+          <span class="switch-text"><strong>回声消除 (AEC)</strong><span>消除扬声器外放回声</span></span>
+          <input id="voiceAECCheck" type="checkbox" checked>
+        </label>
+        <label class="switch-row compact">
+          <span class="switch-text"><strong>智能降噪</strong><span>压制键盘、风扇与底噪</span></span>
+          <input id="voiceDenoiseCheck" type="checkbox" checked>
+        </label>
+        <label class="switch-row compact">
+          <span class="switch-text"><strong>自动增益 (AGC)</strong><span>自动平衡远近音量</span></span>
+          <input id="voiceAGCCheck" type="checkbox" checked>
+        </label>
+        <label class="switch-row compact">
+          <span class="switch-text"><strong>本地试麦 (Loopback)</strong><span>实时监听自己麦的效果（未进频道也可离线试麦）</span></span>
+          <input id="voiceLoopbackCheck" type="checkbox">
+        </label>
+      </div>
+
+      <div class="form-grid two">
+        <div class="field">
+          <label for="voiceRoutePref">语音网络路由策略</label>
+          <select id="voiceRoutePref">
+            <option value="auto">自动优选（房主直连优先，掉线/弱网自动切 VPS 中转）</option>
+            <option value="force_vps">强制使用 VPS 语音中转（不经房主转发）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="voiceBitrate">语音音质码率</label>
+          <select id="voiceBitrate">
+            <option value="32">32 kbps（极省流量）</option>
+            <option value="48" selected>48 kbps（KOOK 标准清晰）</option>
+            <option value="64">64 kbps（高保真语音）</option>
+          </select>
+        </div>
+      </div>
+
+      <label id="voiceRoomPolicyWrap" class="switch-row compact" hidden>
+        <span class="switch-text"><strong>作为房主同步应用到全房</strong><span>房主切换路由策略时将自动同步广播给房间所有成员</span></span>
+        <input id="voiceApplyRoomPolicy" type="checkbox" checked>
+      </label>
+
+      <div class="modal-actions">
+        <button id="refreshAudioDevicesBtn" class="btn" type="button">刷新音频设备</button>
+        <button id="saveVoiceSettingsBtn" class="btn btn-primary" type="button">应用设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Publish to Room Shared Shelf Modal -->
+  <div id="publishShelfModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="publishShelfTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="publishShelfTitle">上架到房间共享架</h3>
+          <span class="panel-kicker">文件留在你的本机 · 全房成员直连拉取 / 增量同步</span>
+        </div>
+        <button id="closePublishShelf" class="btn btn-sm" type="button">关闭</button>
+      </div>
+      <div class="field">
+        <label for="shelfLocalPath">本地文件或游戏文件夹路径</label>
+        <div class="input-row">
+          <input id="shelfLocalPath" class="mono-input" placeholder="点击右侧选择文件或游戏目录">
+          <button id="pickShelfFileBtn" class="btn btn-sm" type="button">选文件</button>
+          <button id="pickShelfDirBtn" class="btn btn-sm" type="button">选文件夹</button>
+        </div>
+      </div>
+      <div class="form-grid two">
+        <div class="field">
+          <label for="shelfCategory">资源分类</label>
+          <select id="shelfCategory">
+            <option value="game">游戏本体</option>
+            <option value="modpack">Mod 整合包</option>
+            <option value="save">联机存档</option>
+            <option value="other">其他文件</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="shelfNote">版本 / 说明备注（可选）</label>
+          <input id="shelfNote" maxlength="120" placeholder="如：v2.3 新增机械动力 Mod">
+        </div>
+      </div>
+      <label class="switch-row compact">
+        <span class="switch-text"><strong>下载前需我手动确认</strong><span>默认关闭：同房成员可直接拉取（最多 3 人并发）</span></span>
+        <input id="shelfRequireAck" type="checkbox">
+      </label>
+      <div class="modal-actions">
+        <button id="cancelPublishShelf" class="btn" type="button">取消</button>
+        <button id="confirmPublishShelf" class="btn btn-primary" type="button">扫描并上架</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Incoming Direct File Offer / Shelf Pull Approval Modal -->
+  <div id="transferOfferModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="transferOfferTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="transferOfferTitle">收到文件传输请求</h3>
+        <span id="transferOfferTag" class="panel-kicker">DIRECT OFFER</span>
+      </div>
+      <p id="transferOfferDesc" class="modal-desc"></p>
+      <div id="transferSaveDirWrap" class="field">
+        <label for="transferSaveDirInput">保存到本地目录</label>
+        <div class="input-row">
+          <input id="transferSaveDirInput" class="mono-input" placeholder="默认下载目录">
+          <button id="pickTransferSaveDirBtn" class="btn btn-sm" type="button">更改</button>
+        </div>
+        <label id="transferOfferIncrementalWrap" class="inline-check" style="margin-top: 6px;" hidden>
+          <input id="transferOfferIncrementalCheck" type="checkbox">
+          <span>增量同步到已有目录（自动跳过一致文件，只下载更新部分）</span>
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button id="rejectTransferOfferBtn" class="btn btn-danger" type="button">拒绝</button>
+        <button id="acceptTransferOfferBtn" class="btn btn-primary" type="button">接受并下载</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast" hidden></div>
   <script src="app.js"></script>
+  <script src="voice-ui.js"></script>
+  <script src="transfer-ui.js"></script>
 </body>
 </html>

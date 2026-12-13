@@ -1,0 +1,1314 @@
+/* LANParty Modular Voice UI & Low-Latency AudioWorklet <-> Go PCM Bridge
+ * Features:
+ *   - Pre-game Lobby Voice Channels (zero TUN / zero admin) + active members drawer with per-peer gain
+ *   - Persistent KOOK-style Sidebar Voice Dock with explicit 4-tier transport badge
+ *     (Host LAN / Host P2P / Host via Tunnel Relay / VPS SFU Relay + reason & failover toast)
+ *   - Inline per-member (including self) speaking ring & 0%~200% volume control in Room Members table
+ *   - Voice Settings Modal (device picker, VAD/PTT, AEC/Denoise/AGC, offline loopback self-test, Auto vs Force VPS)
+ */
+(function () {
+  'use strict';
+
+  function $(id) { return document.getElementById(id); }
+  function app() { return window.LPApp; }
+  function backend() { return window.go && window.go.main && window.go.main.App; }
+
+  const SETTINGS_STORAGE_KEY = 'lp_voice_settings_v1';
+
+  let voiceState = {
+    connected: false,
+    channel_id: '',
+    channel_title: '',
+    muted: false,
+    deafened: false,
+    local_level: 0,
+    local_speaking: false,
+    loopback_test: false,
+    local_preview_only: false,
+    ptt_active: false,
+    ptt_supported: false,
+    route_badge: { mode: 'disconnected', label: '未连接语音', detail: '可在大厅直接开麦，或进房后一键加入语音频道' },
+    peers: []
+  };
+
+  let voiceSettings = {
+    input_mode: 'vad',
+    vad_threshold: 0.025,
+    ptt_hotkey: 'V',
+    aec_enabled: true,
+    denoise_enabled: true,
+    agc_enabled: true,
+    bitrate_kbps: 48,
+    route_preference: 'auto',
+    loopback_test: false
+  };
+
+  let peerStateByID = {};
+  let lobbyChannels = [];
+  let selectedInputDeviceId = localStorage.getItem('lp_voice_in_dev') || '';
+  let selectedOutputDeviceId = localStorage.getItem('lp_voice_out_dev') || '';
+  let lastRouteToastKey = '';
+  let lobbyRefreshTimer = null;
+
+  // Slider drag guard: prevents 100ms voice:levels / 2s agent:members from destroying an actively dragged range slider.
+  let draggingSliderPeerID = null;
+  let deferredMemberRender = false;
+  let deferredVoiceDrawerRender = false;
+  let lastActiveMembersKey = '';
+
+  // Track window-focused WebView PTT state so blur/keyup always releases cleanly.
+  let pttFallbackDown = false;
+
+  function loadSavedVoiceSettings() {
+    try {
+      const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      voiceSettings = {
+        input_mode: parsed.input_mode === 'ptt' ? 'ptt' : 'vad',
+        vad_threshold: typeof parsed.vad_threshold === 'number' && parsed.vad_threshold > 0 ? parsed.vad_threshold : 0.025,
+        ptt_hotkey: typeof parsed.ptt_hotkey === 'string' && parsed.ptt_hotkey ? parsed.ptt_hotkey : 'V',
+        aec_enabled: parsed.aec_enabled !== false,
+        denoise_enabled: parsed.denoise_enabled !== false,
+        agc_enabled: parsed.agc_enabled !== false,
+        bitrate_kbps: typeof parsed.bitrate_kbps === 'number' && parsed.bitrate_kbps >= 16 ? parsed.bitrate_kbps : 48,
+        route_preference: parsed.route_preference === 'force_vps' ? 'force_vps' : 'auto',
+        // Never auto-enable loopback test across app restarts.
+        loopback_test: false
+      };
+    } catch (_) {}
+  }
+
+  function persistVoiceSettings() {
+    try {
+      const toSave = Object.assign({}, voiceSettings, { loopback_test: false });
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(toSave));
+    } catch (_) {}
+  }
+
+  // --- Inline AudioWorklet Processor Source (Capture + Smooth Ring-Buffer Playback) ---
+  const WORKLET_PROCESSOR_SOURCE = [
+    'class LPCaptureProcessor extends AudioWorkletProcessor {',
+    '  constructor(options) {',
+    '    super();',
+    '    const po = (options && options.processorOptions) || {};',
+    '    this.targetRate = po.targetRate || 48000;',
+    '    this.frameSamples = po.frameSamples || 960;',
+    '    this.acc = new Float32Array(this.frameSamples * 4);',
+    '    this.accLen = 0;',
+    '  }',
+    '  resample(input, fromRate, toRate) {',
+    '    if (!fromRate || fromRate === toRate) return input;',
+    '    const ratio = fromRate / toRate;',
+    '    const outLen = Math.max(1, Math.round(input.length / ratio));',
+    '    const out = new Float32Array(outLen);',
+    '    for (let i = 0; i < outLen; i++) {',
+    '      const idx = i * ratio;',
+    '      const lo = Math.floor(idx);',
+    '      const hi = Math.min(input.length - 1, lo + 1);',
+    '      const frac = idx - lo;',
+    '      out[i] = input[lo] * (1 - frac) + input[hi] * frac;',
+    '    }',
+    '    return out;',
+    '  }',
+    '  process(inputs) {',
+    '    const ch = inputs && inputs[0] && inputs[0][0];',
+    '    if (!ch || !ch.length) return true;',
+    '    const data = this.resample(ch, sampleRate, this.targetRate);',
+    '    if (this.accLen + data.length > this.acc.length) {',
+    '      const grown = new Float32Array((this.accLen + data.length) * 2);',
+    '      grown.set(this.acc.subarray(0, this.accLen), 0);',
+    '      this.acc = grown;',
+    '    }',
+    '    this.acc.set(data, this.accLen);',
+    '    this.accLen += data.length;',
+    '    let offset = 0;',
+    '    while (offset + this.frameSamples <= this.accLen) {',
+    '      const pcm = new Int16Array(this.frameSamples);',
+    '      for (let i = 0; i < this.frameSamples; i++) {',
+    '        const s = Math.max(-1, Math.min(1, this.acc[offset + i]));',
+    '        pcm[i] = s < 0 ? (s * 32768) : (s * 32767);',
+    '      }',
+    '      this.port.postMessage(pcm.buffer, [pcm.buffer]);',
+    '      offset += this.frameSamples;',
+    '    }',
+    '    if (offset > 0) {',
+    '      const rem = this.accLen - offset;',
+    '      if (rem > 0) this.acc.copyWithin(0, offset, this.accLen);',
+    '      this.accLen = rem;',
+    '    }',
+    '    return true;',
+    '  }',
+    '}',
+    'class LPPlaybackProcessor extends AudioWorkletProcessor {',
+    '  constructor(options) {',
+    '    super();',
+    '    const po = (options && options.processorOptions) || {};',
+    '    this.sourceRate = po.sourceRate || 48000;',
+    '    this.capacity = Math.max(16384, Math.round(sampleRate * 0.4));',
+    '    this.ring = new Float32Array(this.capacity);',
+    '    this.readIdx = 0;',
+    '    this.writeIdx = 0;',
+    '    this.available = 0;',
+    '    this.primed = false;',
+    '    this.minPrime = Math.round(sampleRate * 0.03);',
+    '    this.maxBuffered = Math.round(sampleRate * 0.16);',
+    '    this.port.onmessage = (ev) => {',
+    '      if (!(ev.data instanceof ArrayBuffer)) return;',
+    '      const int16 = new Int16Array(ev.data);',
+    '      if (!int16.length) return;',
+    '      const ratio = this.sourceRate / sampleRate;',
+    '      const outLen = Math.max(1, Math.round(int16.length / ratio));',
+    '      for (let i = 0; i < outLen; i++) {',
+    '        const idx = i * ratio;',
+    '        const lo = Math.floor(idx);',
+    '        const hi = Math.min(int16.length - 1, lo + 1);',
+    '        const frac = idx - lo;',
+    '        const s = (int16[lo] * (1 - frac) + int16[hi] * frac) / 32768.0;',
+    '        this.ring[this.writeIdx] = s;',
+    '        this.writeIdx = (this.writeIdx + 1) % this.capacity;',
+    '        if (this.available < this.capacity) {',
+    '          this.available++;',
+    '        } else {',
+    '          this.readIdx = (this.readIdx + 1) % this.capacity;',
+    '        }',
+    '      }',
+    '      if (this.available > this.maxBuffered) {',
+    '        const drop = this.available - this.minPrime;',
+    '        this.readIdx = (this.readIdx + drop) % this.capacity;',
+    '        this.available -= drop;',
+    '      }',
+    '      if (!this.primed && this.available >= this.minPrime) {',
+    '        this.primed = true;',
+    '      }',
+    '    };',
+    '  }',
+    '  process(_inputs, outputs) {',
+    '    const out = outputs && outputs[0] && outputs[0][0];',
+    '    if (!out) return true;',
+    '    if (!this.primed || this.available === 0) {',
+    '      out.fill(0);',
+    '      this.primed = false;',
+    '      return true;',
+    '    }',
+    '    for (let i = 0; i < out.length; i++) {',
+    '      if (this.available > 0) {',
+    '        out[i] = this.ring[this.readIdx];',
+    '        this.readIdx = (this.readIdx + 1) % this.capacity;',
+    '        this.available--;',
+    '      } else {',
+    '        out[i] = 0;',
+    '        this.primed = false;',
+    '      }',
+    '    }',
+    '    return true;',
+    '  }',
+    '}',
+    'registerProcessor("lp-capture-processor", LPCaptureProcessor);',
+    'registerProcessor("lp-playback-processor", LPPlaybackProcessor);'
+  ].join('\n');
+
+  // --- Low-Latency WebAudio (AudioWorklet + ScriptProcessor fallback) <-> Go Loopback Binary PCM Bridge ---
+  const audioBridge = {
+    ws: null,
+    ctx: null,
+    stream: null,
+    source: null,
+    captureNode: null,
+    playbackNode: null,
+    silentGain: null,
+    usingWorklet: false,
+    nextPlayTime: 0,
+    sampleRate: 48000,
+    frameSamples: 960,
+    pcmAcc: new Float32Array(0),
+    activeInputDeviceId: '',
+    activeAEC: true,
+    activeDenoise: true,
+    activeAGC: true,
+
+    isRunning() {
+      return !!(this.ctx && this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING));
+    },
+
+    async setOutputDevice(deviceId) {
+      if (!this.ctx || typeof this.ctx.setSinkId !== 'function') return;
+      try {
+        await this.ctx.setSinkId(deviceId || '');
+      } catch (err) {
+        if (app()) app().addLog('voice', '切换音频输出设备失败：' + (err && err.message ? err.message : err));
+      }
+    },
+
+    async start() {
+      this.stop();
+      if (!backend() || typeof backend().VoiceAudioBridgeURL !== 'function') return;
+      try {
+        const info = await backend().VoiceAudioBridgeURL();
+        this.sampleRate = info.sample_rate || 48000;
+        this.frameSamples = info.frame_samples || 960;
+
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        this.ctx = new AudioCtx({ sampleRate: this.sampleRate, latencyHint: 'interactive' });
+        if (this.ctx.state === 'suspended' && typeof this.ctx.resume === 'function') {
+          await this.ctx.resume().catch(function () {});
+        }
+        if (selectedOutputDeviceId && typeof this.ctx.setSinkId === 'function') {
+          await this.ctx.setSinkId(selectedOutputDeviceId).catch(function () {});
+        }
+
+        // Prefer AudioWorklet via inline Blob URL; fall back cleanly to ScriptProcessorNode if unsupported.
+        this.usingWorklet = false;
+        if (this.ctx.audioWorklet && typeof AudioWorkletNode === 'function' && typeof Blob === 'function' && typeof URL !== 'undefined') {
+          let blobUrl = '';
+          try {
+            const blob = new Blob([WORKLET_PROCESSOR_SOURCE], { type: 'application/javascript' });
+            blobUrl = URL.createObjectURL(blob);
+            await this.ctx.audioWorklet.addModule(blobUrl);
+            this.playbackNode = new AudioWorkletNode(this.ctx, 'lp-playback-processor', {
+              numberOfInputs: 0,
+              numberOfOutputs: 1,
+              outputChannelCount: [1],
+              processorOptions: { sourceRate: this.sampleRate }
+            });
+            this.playbackNode.connect(this.ctx.destination);
+            this.usingWorklet = true;
+          } catch (_) {
+            this.usingWorklet = false;
+            if (this.playbackNode) {
+              try { this.playbackNode.disconnect(); } catch (__) {}
+              this.playbackNode = null;
+            }
+          } finally {
+            if (blobUrl) {
+              try { URL.revokeObjectURL(blobUrl); } catch (__) {}
+            }
+          }
+        }
+
+        const ws = new WebSocket(info.url);
+        ws.binaryType = 'arraybuffer';
+        this.ws = ws;
+        this.nextPlayTime = 0;
+
+        ws.onmessage = (ev) => {
+          if (!(ev.data instanceof ArrayBuffer) || !this.ctx) return;
+          if (this.usingWorklet && this.playbackNode) {
+            this.playbackNode.port.postMessage(ev.data, [ev.data]);
+            return;
+          }
+          const int16 = new Int16Array(ev.data);
+          if (!int16.length) return;
+          const buf = this.ctx.createBuffer(1, int16.length, this.sampleRate);
+          const ch = buf.getChannelData(0);
+          for (let i = 0; i < int16.length; i++) {
+            ch[i] = int16[i] / 32768.0;
+          }
+          const src = this.ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(this.ctx.destination);
+          const now = this.ctx.currentTime;
+          if (this.nextPlayTime < now || this.nextPlayTime > now + 0.16) {
+            this.nextPlayTime = now + 0.02;
+          }
+          src.start(this.nextPlayTime);
+          this.nextPlayTime += buf.duration;
+        };
+
+        this.activeInputDeviceId = selectedInputDeviceId;
+        this.activeAEC = !!voiceSettings.aec_enabled;
+        this.activeDenoise = !!voiceSettings.denoise_enabled;
+        this.activeAGC = !!voiceSettings.agc_enabled;
+
+        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+          const audioConstraints = {
+            echoCancellation: this.activeAEC,
+            noiseSuppression: this.activeDenoise,
+            autoGainControl: this.activeAGC,
+            channelCount: 1,
+            sampleRate: this.sampleRate
+          };
+          if (selectedInputDeviceId) {
+            audioConstraints.deviceId = { ideal: selectedInputDeviceId };
+          }
+          try {
+            this.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+            if (!this.ctx) return;
+            this.source = this.ctx.createMediaStreamSource(this.stream);
+            const silent = this.ctx.createGain();
+            silent.gain.value = 0;
+            this.silentGain = silent;
+
+            if (this.usingWorklet) {
+              const capNode = new AudioWorkletNode(this.ctx, 'lp-capture-processor', {
+                numberOfInputs: 1,
+                numberOfOutputs: 1,
+                outputChannelCount: [1],
+                processorOptions: {
+                  targetRate: this.sampleRate,
+                  frameSamples: this.frameSamples
+                }
+              });
+              capNode.port.onmessage = (ev) => {
+                if (this.ws && this.ws.readyState === WebSocket.OPEN && ev.data instanceof ArrayBuffer) {
+                  this.ws.send(ev.data);
+                }
+              };
+              this.captureNode = capNode;
+              this.source.connect(capNode);
+              capNode.connect(silent);
+              silent.connect(this.ctx.destination);
+            } else {
+              // Fallback for WebViews without AudioWorklet support.
+              const proc = this.ctx.createScriptProcessor(1024, 1, 1);
+              this.captureNode = proc;
+              this.pcmAcc = new Float32Array(0);
+              const inRate = this.ctx.sampleRate || this.sampleRate;
+              proc.onaudioprocess = (e) => {
+                if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+                const input = e.inputBuffer.getChannelData(0);
+                const resampled = resampleLinear(input, inRate, this.sampleRate);
+                const combined = new Float32Array(this.pcmAcc.length + resampled.length);
+                combined.set(this.pcmAcc, 0);
+                combined.set(resampled, this.pcmAcc.length);
+                let offset = 0;
+                while (offset + this.frameSamples <= combined.length) {
+                  const out = new Int16Array(this.frameSamples);
+                  for (let i = 0; i < this.frameSamples; i++) {
+                    const s = Math.max(-1, Math.min(1, combined[offset + i]));
+                    out[i] = s < 0 ? s * 32768 : s * 32767;
+                  }
+                  this.ws.send(out.buffer);
+                  offset += this.frameSamples;
+                }
+                this.pcmAcc = combined.slice(offset);
+              };
+              this.source.connect(proc);
+              proc.connect(silent);
+              silent.connect(this.ctx.destination);
+            }
+          } catch (micErr) {
+            if (app()) app().addLog('voice', '麦克风采集未开启（可正常收听队友语音）：' + (micErr && micErr.message ? micErr.message : micErr));
+          }
+        }
+      } catch (err) {
+        if (app()) app().addLog('voice', '音频桥接初始化失败：' + (err && err.message ? err.message : err));
+      }
+    },
+
+    stop() {
+      if (this.captureNode) {
+        try {
+          if (this.captureNode.port) this.captureNode.port.onmessage = null;
+          this.captureNode.disconnect();
+        } catch (_) {}
+        this.captureNode = null;
+      }
+      if (this.playbackNode) {
+        try { this.playbackNode.disconnect(); } catch (_) {}
+        this.playbackNode = null;
+      }
+      if (this.silentGain) {
+        try { this.silentGain.disconnect(); } catch (_) {}
+        this.silentGain = null;
+      }
+      if (this.source) {
+        try { this.source.disconnect(); } catch (_) {}
+        this.source = null;
+      }
+      if (this.stream) {
+        this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (_) {} });
+        this.stream = null;
+      }
+      if (this.ws) {
+        try { this.ws.close(); } catch (_) {}
+        this.ws = null;
+      }
+      if (this.ctx) {
+        try { this.ctx.close(); } catch (_) {}
+        this.ctx = null;
+      }
+      this.usingWorklet = false;
+      this.pcmAcc = new Float32Array(0);
+    }
+  };
+
+  function resampleLinear(input, fromRate, toRate) {
+    if (!fromRate || fromRate === toRate) return input;
+    const ratio = fromRate / toRate;
+    const outLen = Math.max(1, Math.round(input.length / ratio));
+    const out = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const idx = i * ratio;
+      const lo = Math.floor(idx);
+      const hi = Math.min(input.length - 1, lo + 1);
+      const frac = idx - lo;
+      out[i] = input[lo] * (1 - frac) + input[hi] * frac;
+    }
+    return out;
+  }
+
+  function badgeClass(mode) {
+    switch (mode) {
+      case 'host_lan': return 'voice-badge host-lan';
+      case 'host_p2p': return 'voice-badge host-p2p';
+      case 'host_tunnel_relay': return 'voice-badge host-relay';
+      case 'vps_sfu': return 'voice-badge vps-sfu';
+      default: return 'voice-badge disconnected';
+    }
+  }
+
+  function badgeIcon(mode) {
+    switch (mode) {
+      case 'host_lan':
+      case 'host_p2p': return '🟢 ';
+      case 'host_tunnel_relay': return '🟡 ';
+      case 'vps_sfu': return '🟠 ';
+      default: return '';
+    }
+  }
+
+  function updatePeerLookup(peers) {
+    peerStateByID = {};
+    (peers || []).forEach(function (p) {
+      peerStateByID[String(p.peer_id)] = p;
+    });
+  }
+
+  function renderVoiceDock() {
+    const badge = voiceState.route_badge || { mode: 'disconnected', label: '未连接语音', detail: '' };
+    const connected = !!voiceState.connected;
+    const previewOnly = !connected && !!voiceState.local_preview_only;
+
+    const dot = $('voiceDockDot');
+    if (dot) {
+      dot.className = 'dot ' + (connected ? (badge.mode === 'vps_sfu' ? 'reconnecting' : 'online') : (previewOnly ? 'reconnecting' : ''));
+    }
+    const chEl = $('voiceDockChannel');
+    if (chEl) {
+      if (connected) {
+        chEl.textContent = voiceState.channel_title || voiceState.channel_id || '语音频道';
+      } else if (previewOnly) {
+        chEl.textContent = '本地试麦中';
+      } else {
+        chEl.textContent = '未加入语音';
+      }
+    }
+    const leaveBtn = $('voiceLeaveBtn');
+    if (leaveBtn) leaveBtn.hidden = !connected;
+
+    const badgeEl = $('voiceRouteBadge');
+    if (badgeEl) {
+      badgeEl.className = badgeClass(badge.mode);
+      badgeEl.textContent = previewOnly
+        ? '🎙️ 离线试麦预览'
+        : (badgeIcon(badge.mode) + (badge.label || '未连接语音'));
+      badgeEl.title = badge.detail || '';
+    }
+    const rttEl = $('voiceRouteRTT');
+    if (rttEl) {
+      if (connected && badge.rtt_ms > 0) {
+        rttEl.textContent = badge.rtt_ms.toFixed(0) + 'ms' + (badge.loss_pct > 0.5 ? (' · ' + badge.loss_pct.toFixed(0) + '%丢') : '');
+      } else {
+        rttEl.textContent = '';
+      }
+    }
+    const detailEl = $('voiceRouteDetail');
+    if (detailEl) {
+      detailEl.textContent = previewOnly
+        ? '正在本地试麦（未发送至网络）· 可在设置中调节降噪与阈值'
+        : (badge.detail || '不进游戏也能在大厅开麦 · 房主掉线自动切 VPS 不断麦');
+    }
+
+    const meterWrap = $('voiceMicMeterWrap');
+    const meterFill = $('voiceMicMeterFill');
+    if (meterWrap && meterFill) {
+      meterWrap.hidden = !connected && !previewOnly;
+      const pct = Math.min(100, Math.round((voiceState.local_level || 0) * 260));
+      meterFill.style.width = pct + '%';
+      meterFill.classList.toggle('speaking', !!voiceState.local_speaking);
+    }
+
+    const modalMeter = $('voiceSettingsMeterFill');
+    if (modalMeter) {
+      const pct = Math.min(100, Math.round((voiceState.local_level || 0) * 260));
+      modalMeter.style.width = pct + '%';
+      modalMeter.classList.toggle('speaking', !!voiceState.local_speaking);
+    }
+    const modalBadge = $('voiceModalRouteBadge');
+    const modalDesc = $('voiceModalRouteDesc');
+    if (modalBadge) {
+      modalBadge.className = badgeClass(badge.mode);
+      modalBadge.textContent = previewOnly
+        ? '🎙️ 离线试麦预览'
+        : (badgeIcon(badge.mode) + (badge.label || '未连接语音'));
+    }
+    if (modalDesc) {
+      modalDesc.textContent = previewOnly
+        ? '本地试麦已开启：可实时查看麦克风电平、VAD 阈值线并监听降噪效果'
+        : (badge.detail || '可在大厅直接开麦，或进入游戏房后自动优选房主直连');
+    }
+
+    const muteBtn = $('voiceMuteBtn');
+    if (muteBtn) {
+      muteBtn.textContent = voiceState.muted ? '🔇 已闭麦' : '🎙️ 开麦';
+      muteBtn.classList.toggle('btn-danger', !!voiceState.muted);
+    }
+    const deafBtn = $('voiceDeafenBtn');
+    if (deafBtn) {
+      deafBtn.textContent = voiceState.deafened ? '🔕 已闭耳' : '🎧 收听';
+      deafBtn.classList.toggle('btn-danger', !!voiceState.deafened);
+    }
+
+    // Room telemetry Voice cell
+    const st = app() ? app().getStatus() : {};
+    const roomBtn = $('roomVoiceToggleBtn');
+    const roomSum = $('roomVoiceSummary');
+    if (roomBtn && roomSum) {
+      const inThisRoomVoice = connected && st.room_code && voiceState.channel_id === st.room_code;
+      if (inThisRoomVoice) {
+        roomBtn.textContent = '退出语音';
+        roomSum.textContent = badgeIcon(badge.mode) + (badge.label || '已连麦');
+      } else if (connected) {
+        roomBtn.textContent = '切到本房语音';
+        roomSum.textContent = '在 ' + (voiceState.channel_title || voiceState.channel_id);
+      } else {
+        roomBtn.textContent = '加入语音';
+        roomSum.textContent = '未入麦';
+      }
+    }
+  }
+
+  function buildPeerVolumeControls(peerID, peerObj) {
+    const ctrl = document.createElement('div');
+    ctrl.className = 'inline-vol-row';
+
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = 'copy-mini' + (peerObj.local_muted ? ' danger-mini' : '');
+    muteBtn.textContent = peerObj.local_muted ? '已屏蔽' : '屏蔽';
+    muteBtn.title = '仅在本地静音该成员';
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = '200';
+    slider.step = '5';
+    slider.value = String(Math.round((peerObj.gain != null ? peerObj.gain : 1.0) * 100));
+    slider.className = 'inline-vol-slider';
+    slider.title = '独立调节该队友音量 (0%~200%)';
+
+    const pct = document.createElement('span');
+    pct.className = 'mono muted inline-vol-pct';
+    pct.textContent = slider.value + '%';
+
+    const startDrag = function () {
+      draggingSliderPeerID = String(peerID);
+    };
+    slider.addEventListener('mousedown', startDrag);
+    slider.addEventListener('pointerdown', startDrag);
+    slider.addEventListener('touchstart', startDrag, { passive: true });
+
+    slider.addEventListener('input', function () {
+      pct.textContent = slider.value + '%';
+      const g = Number(slider.value) / 100.0;
+      peerObj.gain = g;
+      if (backend() && typeof backend().SetVoicePeerVolume === 'function') {
+        backend().SetVoicePeerVolume(String(peerID), g, !!peerObj.local_muted);
+      }
+    });
+
+    muteBtn.addEventListener('click', function () {
+      const nextMute = !peerObj.local_muted;
+      peerObj.local_muted = nextMute;
+      if (backend() && typeof backend().SetVoicePeerVolume === 'function') {
+        backend().SetVoicePeerVolume(String(peerID), Number(slider.value) / 100.0, nextMute);
+      }
+      muteBtn.textContent = nextMute ? '已屏蔽' : '屏蔽';
+      muteBtn.classList.toggle('danger-mini', nextMute);
+      updateInlineMemberVoiceIndicators();
+    });
+
+    ctrl.appendChild(muteBtn);
+    ctrl.appendChild(slider);
+    ctrl.appendChild(pct);
+    return ctrl;
+  }
+
+  function applyPillAppearance(pill, speaking, muted, deafened, localMuted) {
+    const isSpeaking = !!speaking && !muted && !localMuted && !deafened;
+    const isMuted = !!muted || !!localMuted || !!deafened;
+    pill.classList.toggle('speaking', isSpeaking);
+    pill.classList.toggle('muted', isMuted);
+    if (localMuted) {
+      pill.textContent = '🔇';
+      pill.title = '本地已屏蔽';
+    } else if (deafened) {
+      pill.textContent = '🔕';
+      pill.title = '已闭耳';
+    } else if (muted) {
+      pill.textContent = '🔇';
+      pill.title = '已闭麦';
+    } else if (isSpeaking) {
+      pill.textContent = '🔊';
+      pill.title = '正在说话';
+    } else {
+      pill.textContent = '🔊';
+      pill.title = '语音在线';
+    }
+  }
+
+  // Compact Voice Channel Members drawer inside #lobbyVoicePanel (visible whenever connected to voice, even in Lobby!)
+  function renderActiveVoiceMembers(force) {
+    const wrap = $('lobbyVoiceActiveMembers');
+    if (!wrap) return;
+    if (!voiceState.connected) {
+      wrap.hidden = true;
+      wrap.textContent = '';
+      lastActiveMembersKey = '';
+      return;
+    }
+
+    const peers = voiceState.peers || [];
+    const cfg = app() ? app().getServerConfig() : { playerName: 'Player' };
+    const selfName = cfg.playerName || 'Player';
+    const membersKey = voiceState.channel_id + '|' + selfName + '|' + peers.map(function (p) {
+      return p.peer_id + ':' + (p.player_name || '') + ':' + (p.local_muted ? 1 : 0);
+    }).join(',');
+
+    if (!force && membersKey === lastActiveMembersKey && !wrap.hidden) {
+      updateInlineMemberVoiceIndicators();
+      return;
+    }
+    if (draggingSliderPeerID) {
+      deferredVoiceDrawerRender = true;
+      updateInlineMemberVoiceIndicators();
+      return;
+    }
+
+    lastActiveMembersKey = membersKey;
+    wrap.hidden = false;
+    wrap.textContent = '';
+
+    const head = document.createElement('div');
+    head.className = 'voice-active-members-head';
+    const leftTitle = document.createElement('span');
+    leftTitle.textContent = '🎙️ 当前语音频道成员 · ' + (voiceState.channel_title || voiceState.channel_id) + ' (' + (peers.length + 1) + ' 人)';
+    head.appendChild(leftTitle);
+    const leaveMini = document.createElement('button');
+    leaveMini.type = 'button';
+    leaveMini.className = 'btn btn-danger btn-xs';
+    leaveMini.textContent = '退出频道';
+    leaveMini.addEventListener('click', leaveVoice);
+    head.appendChild(leaveMini);
+    wrap.appendChild(head);
+
+    const list = document.createElement('div');
+    list.className = 'voice-active-members-list';
+
+    // Self row first
+    const selfRow = document.createElement('div');
+    selfRow.className = 'voice-active-member-row';
+    const selfInfo = document.createElement('div');
+    selfInfo.className = 'voice-active-member-info';
+    const selfPill = document.createElement('span');
+    selfPill.className = 'voice-member-dot';
+    selfPill.style.marginLeft = '0';
+    selfPill.setAttribute('data-voice-self-dot', '1');
+    applyPillAppearance(selfPill, voiceState.local_speaking, voiceState.muted, voiceState.deafened, false);
+    const selfNameEl = document.createElement('span');
+    selfNameEl.className = 'voice-active-member-name';
+    selfNameEl.textContent = selfName + ' (我)';
+    selfInfo.appendChild(selfPill);
+    selfInfo.appendChild(selfNameEl);
+    selfRow.appendChild(selfInfo);
+    const selfStatus = document.createElement('span');
+    selfStatus.className = 'mono muted';
+    selfStatus.style.fontSize = '11px';
+    selfStatus.setAttribute('data-voice-self-label', '1');
+    selfStatus.textContent = voiceState.deafened ? '已闭耳' : (voiceState.muted ? '已闭麦' : '本机');
+    selfRow.appendChild(selfStatus);
+    list.appendChild(selfRow);
+
+    // Remote peers with live speaking rings, mute badges, and 0%~200% volume sliders + local mute
+    peers.forEach(function (p) {
+      const row = document.createElement('div');
+      row.className = 'voice-active-member-row';
+
+      const info = document.createElement('div');
+      info.className = 'voice-active-member-info';
+      const pill = document.createElement('span');
+      pill.className = 'voice-member-dot';
+      pill.style.marginLeft = '0';
+      pill.setAttribute('data-voice-peer-dot', String(p.peer_id));
+      applyPillAppearance(pill, p.speaking, p.muted, p.deafened, p.local_muted);
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'voice-active-member-name';
+      nameEl.textContent = (p.player_name || ('Peer ' + p.peer_id)) + (p.is_host ? ' (房主)' : '');
+      info.appendChild(pill);
+      info.appendChild(nameEl);
+      row.appendChild(info);
+
+      const ctrlWrap = document.createElement('div');
+      ctrlWrap.className = 'voice-active-member-ctrl';
+      const volRow = buildPeerVolumeControls(p.peer_id, p);
+      volRow.style.marginTop = '0';
+      ctrlWrap.appendChild(volRow);
+      row.appendChild(ctrlWrap);
+
+      list.appendChild(row);
+    });
+
+    wrap.appendChild(list);
+  }
+
+  function renderLobbyVoiceChannels() {
+    const grid = $('lobbyVoiceGrid');
+    if (!grid) return;
+    grid.textContent = '';
+    if (!lobbyChannels.length) {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.style.fontSize = '12px';
+      empty.textContent = '连接信令服务器后将展示大厅常驻语音频道，或点击上方「+ 新建语音房」直接开麦。';
+      grid.appendChild(empty);
+      return;
+    }
+
+    const st = app() ? app().getStatus() : {};
+
+    lobbyChannels.forEach(function (ch) {
+      const card = document.createElement('div');
+      const isCurrent = voiceState.connected && voiceState.channel_id === ch.channel_id;
+      const inMatchingGameRoom = !!(st && st.running && ch.room_code && st.room_code === ch.room_code);
+      const lockedOut = !!ch.has_password && !isCurrent && !inMatchingGameRoom;
+
+      card.className = 'voice-channel-card' + (isCurrent ? ' active' : '');
+
+      const head = document.createElement('div');
+      head.className = 'voice-channel-head';
+      const title = document.createElement('strong');
+      title.textContent = (ch.has_password ? '🔒 ' : '🔊 ') + (ch.title || ch.channel_id);
+      const pill = document.createElement('span');
+      const isHostHub = ch.active_hub === 'host';
+      pill.className = isHostHub ? 'voice-badge host-p2p' : 'voice-badge vps-sfu';
+      pill.textContent = isHostHub ? '🟢 房主网络' : '🟠 VPS 中转';
+      head.appendChild(title);
+      head.appendChild(pill);
+      card.appendChild(head);
+
+      const meta = document.createElement('div');
+      meta.className = 'voice-channel-meta';
+      const memberStr = (ch.members && ch.members.length) ? ch.members.join('、') : '空闲中，点击即可开麦';
+      meta.textContent = (ch.member_count || 0) + '/' + (ch.max_members || 32) + ' 人 · ' + memberStr;
+      card.appendChild(meta);
+
+      const actions = document.createElement('div');
+      actions.className = 'voice-channel-actions';
+      if (lockedOut) {
+        const lockBadge = document.createElement('span');
+        lockBadge.className = 'voice-lock-badge';
+        lockBadge.textContent = '🔒 加密房间';
+        lockBadge.title = '该语音频道属于加密游戏房间，请先输入房间密码进入房间后再加入语音';
+        actions.appendChild(lockBadge);
+      } else {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = isCurrent ? 'btn btn-danger btn-xs' : 'btn btn-primary btn-xs';
+        btn.textContent = isCurrent ? '退出语音频道' : '一键加入开麦';
+        btn.addEventListener('click', function () {
+          if (isCurrent) {
+            leaveVoice();
+          } else {
+            joinVoice(ch.channel_id, ch.title || ch.channel_id);
+          }
+        });
+        actions.appendChild(btn);
+      }
+      card.appendChild(actions);
+      grid.appendChild(card);
+    });
+  }
+
+  function isLobbyStageVisible() {
+    if (document.hidden) return false;
+    const sessionView = $('view-session');
+    const lobbyStage = $('lobbyStage');
+    return !!(sessionView && !sessionView.hidden && lobbyStage && !lobbyStage.hidden);
+  }
+
+  async function refreshLobbyChannels() {
+    if (!backend() || typeof backend().ListVoiceChannels !== 'function' || !app()) return;
+    const cfg = app().getServerConfig();
+    if (!cfg.serverUrl) return;
+    try {
+      const list = await backend().ListVoiceChannels(cfg.serverUrl, cfg.groupSecret);
+      lobbyChannels = Array.isArray(list) ? list : [];
+      renderLobbyVoiceChannels();
+    } catch (_) {
+      // Silent during idle refresh.
+    }
+  }
+
+  async function joinVoice(channelID, title) {
+    if (!backend() || typeof backend().JoinVoiceChannel !== 'function' || !app()) return;
+    const cfg = app().getServerConfig();
+    try {
+      const snap = await backend().JoinVoiceChannel({
+        server_url: cfg.serverUrl,
+        group_secret: cfg.groupSecret,
+        channel_id: channelID,
+        title: title || '',
+        player_name: cfg.playerName || 'Player'
+      });
+      applyVoiceSnapshot(snap);
+      await audioBridge.start();
+      if (app()) app().showToast('已加入语音：' + (snap.channel_title || channelID));
+      refreshLobbyChannels();
+    } catch (err) {
+      if (app()) app().showToast('加入语音失败：' + (err && err.message ? err.message : err), true);
+    }
+  }
+
+  async function leaveVoice() {
+    pttFallbackDown = false;
+    audioBridge.stop();
+    if (!backend() || typeof backend().LeaveVoiceChannel !== 'function') return;
+    try {
+      await backend().LeaveVoiceChannel();
+      const snap = await backend().VoiceState();
+      applyVoiceSnapshot(snap);
+      if (snap && snap.local_preview_only) {
+        await audioBridge.start();
+      }
+      refreshLobbyChannels();
+    } catch (_) {}
+  }
+
+  function applyVoiceSnapshot(snap) {
+    if (!snap) return;
+    const prevConnected = !!voiceState.connected;
+    const prevPeersKey = JSON.stringify(Object.keys(peerStateByID).sort());
+    voiceState = snap;
+    updatePeerLookup(snap.peers);
+    renderVoiceDock();
+    renderLobbyVoiceChannels();
+    renderActiveVoiceMembers(false);
+    const nextPeersKey = JSON.stringify(Object.keys(peerStateByID).sort());
+    if ((prevConnected !== !!snap.connected || prevPeersKey !== nextPeersKey) && app()) {
+      app().rerenderMembers();
+    } else {
+      updateInlineMemberVoiceIndicators();
+    }
+  }
+
+  function updateInlineMemberVoiceIndicators() {
+    document.querySelectorAll('[data-voice-self-dot]').forEach(function (el) {
+      applyPillAppearance(el, voiceState.local_speaking, voiceState.muted, voiceState.deafened, false);
+    });
+    document.querySelectorAll('[data-voice-self-label]').forEach(function (el) {
+      el.textContent = voiceState.deafened ? '已闭耳' : (voiceState.muted ? '已闭麦' : (voiceState.local_speaking ? '说话中' : '本机'));
+    });
+    document.querySelectorAll('[data-voice-peer-dot]').forEach(function (el) {
+      const pid = el.getAttribute('data-voice-peer-dot');
+      const p = peerStateByID[pid];
+      if (!p) return;
+      applyPillAppearance(el, p.speaking, p.muted, p.deafened, p.local_muted);
+    });
+  }
+
+  // Tight UI integration: decorate each Room Member row (including self!) with inline speaking ring + 0%~200% volume slider!
+  function decorateMemberRow(row, nameTd, m) {
+    if (!voiceState.connected) return;
+
+    if (m.is_self) {
+      const selfPill = document.createElement('span');
+      selfPill.className = 'voice-member-dot';
+      selfPill.setAttribute('data-voice-self-dot', '1');
+      applyPillAppearance(selfPill, voiceState.local_speaking, voiceState.muted, voiceState.deafened, false);
+      nameTd.appendChild(selfPill);
+      return;
+    }
+
+    const p = peerStateByID[String(m.peer_id)];
+    if (!p) return;
+
+    const pill = document.createElement('span');
+    pill.className = 'voice-member-dot';
+    pill.setAttribute('data-voice-peer-dot', String(m.peer_id));
+    applyPillAppearance(pill, p.speaking, p.muted, p.deafened, p.local_muted);
+    nameTd.appendChild(pill);
+
+    nameTd.appendChild(buildPeerVolumeControls(m.peer_id, p));
+  }
+
+  async function refreshAudioDeviceList() {
+    const inSel = $('voiceInputDevice');
+    const outSel = $('voiceOutputDevice');
+    if (!inSel || !outSel || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      inSel.textContent = '';
+      outSel.textContent = '';
+      const defIn = document.createElement('option');
+      defIn.value = '';
+      defIn.textContent = '系统默认麦克风';
+      inSel.appendChild(defIn);
+      const defOut = document.createElement('option');
+      defOut.value = '';
+      defOut.textContent = '系统默认输出设备';
+      outSel.appendChild(defOut);
+      devices.forEach(function (d) {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        if (d.kind === 'audioinput') {
+          opt.textContent = d.label || ('麦克风 ' + inSel.options.length);
+          if (d.deviceId === selectedInputDeviceId) opt.selected = true;
+          inSel.appendChild(opt);
+        } else if (d.kind === 'audiooutput') {
+          opt.textContent = d.label || ('输出设备 ' + outSel.options.length);
+          if (d.deviceId === selectedOutputDeviceId) opt.selected = true;
+          outSel.appendChild(opt);
+        }
+      });
+    } catch (_) {}
+  }
+
+  async function openVoiceSettingsModal() {
+    if (backend() && typeof backend().VoiceSettings === 'function') {
+      try {
+        voiceSettings = await backend().VoiceSettings();
+      } catch (_) {}
+    }
+    if ($('voiceInputMode')) $('voiceInputMode').value = voiceSettings.input_mode || 'vad';
+    if ($('voicePTTHotkey')) $('voicePTTHotkey').value = voiceSettings.ptt_hotkey || 'V';
+    if ($('voiceVADThreshold')) {
+      $('voiceVADThreshold').value = String(voiceSettings.vad_threshold || 0.025);
+      updateVADThresholdUI();
+    }
+    if ($('voiceAECCheck')) $('voiceAECCheck').checked = !!voiceSettings.aec_enabled;
+    if ($('voiceDenoiseCheck')) $('voiceDenoiseCheck').checked = !!voiceSettings.denoise_enabled;
+    if ($('voiceAGCCheck')) $('voiceAGCCheck').checked = !!voiceSettings.agc_enabled;
+    if ($('voiceLoopbackCheck')) $('voiceLoopbackCheck').checked = !!voiceSettings.loopback_test;
+    if ($('voiceRoutePref')) $('voiceRoutePref').value = voiceSettings.route_preference || 'auto';
+    if ($('voiceBitrate')) $('voiceBitrate').value = String(voiceSettings.bitrate_kbps || 48);
+
+    const st = app() ? app().getStatus() : {};
+    const hostPolicyWrap = $('voiceRoomPolicyWrap');
+    if (hostPolicyWrap) {
+      hostPolicyWrap.hidden = !(st && st.running && st.role === 'host');
+    }
+
+    await refreshAudioDeviceList();
+    renderVoiceDock();
+    if ($('voiceSettingsModal')) $('voiceSettingsModal').hidden = false;
+  }
+
+  function updateVADThresholdUI() {
+    const val = Number(($('voiceVADThreshold') && $('voiceVADThreshold').value) || 0.025);
+    if ($('voiceVADVal')) $('voiceVADVal').textContent = (val * 100).toFixed(1) + '%';
+    if ($('voiceSettingsThresholdMark')) {
+      $('voiceSettingsThresholdMark').style.left = Math.min(100, Math.round(val * 260)) + '%';
+    }
+  }
+
+  function readModalVoiceSettings() {
+    return {
+      input_mode: ($('voiceInputMode') && $('voiceInputMode').value) || 'vad',
+      vad_threshold: Number(($('voiceVADThreshold') && $('voiceVADThreshold').value) || 0.025),
+      ptt_hotkey: ($('voicePTTHotkey') && $('voicePTTHotkey').value) || 'V',
+      aec_enabled: !!($('voiceAECCheck') && $('voiceAECCheck').checked),
+      denoise_enabled: !!($('voiceDenoiseCheck') && $('voiceDenoiseCheck').checked),
+      agc_enabled: !!($('voiceAGCCheck') && $('voiceAGCCheck').checked),
+      bitrate_kbps: Number(($('voiceBitrate') && $('voiceBitrate').value) || 48),
+      route_preference: ($('voiceRoutePref') && $('voiceRoutePref').value) || 'auto',
+      loopback_test: !!($('voiceLoopbackCheck') && $('voiceLoopbackCheck').checked)
+    };
+  }
+
+  async function applySettingsToBridge(next, prevInDev, prevOutDev) {
+    const needAudio = !!voiceState.connected || !!next.loopback_test;
+    if (!needAudio) {
+      audioBridge.stop();
+      return;
+    }
+
+    const micConstraintsChanged =
+      selectedInputDeviceId !== prevInDev ||
+      !!next.aec_enabled !== audioBridge.activeAEC ||
+      !!next.denoise_enabled !== audioBridge.activeDenoise ||
+      !!next.agc_enabled !== audioBridge.activeAGC;
+
+    if (!audioBridge.isRunning() || micConstraintsChanged) {
+      await audioBridge.start();
+    } else if (selectedOutputDeviceId !== prevOutDev) {
+      // Seamless output device hot-switch without dropping WS or mic capture.
+      await audioBridge.setOutputDevice(selectedOutputDeviceId);
+    }
+  }
+
+  async function handleLiveLoopbackToggle() {
+    const prevIn = selectedInputDeviceId;
+    const prevOut = selectedOutputDeviceId;
+    const next = readModalVoiceSettings();
+    voiceSettings = next;
+    persistVoiceSettings();
+    if (backend() && typeof backend().SetVoiceSettings === 'function') {
+      const snap = await backend().SetVoiceSettings(next);
+      applyVoiceSnapshot(snap);
+    }
+    await applySettingsToBridge(next, prevIn, prevOut);
+  }
+
+  async function saveVoiceSettings() {
+    const prevIn = selectedInputDeviceId;
+    const prevOut = selectedOutputDeviceId;
+    selectedInputDeviceId = ($('voiceInputDevice') && $('voiceInputDevice').value) || '';
+    selectedOutputDeviceId = ($('voiceOutputDevice') && $('voiceOutputDevice').value) || '';
+    localStorage.setItem('lp_voice_in_dev', selectedInputDeviceId);
+    localStorage.setItem('lp_voice_out_dev', selectedOutputDeviceId);
+
+    const next = readModalVoiceSettings();
+    voiceSettings = next;
+    persistVoiceSettings();
+
+    if (backend() && typeof backend().SetVoiceSettings === 'function') {
+      const snap = await backend().SetVoiceSettings(next);
+      applyVoiceSnapshot(snap);
+    }
+    const applyRoom = !!($('voiceApplyRoomPolicy') && $('voiceApplyRoomPolicy').checked);
+    if (backend() && typeof backend().SetVoiceRoutePreference === 'function') {
+      const snap = await backend().SetVoiceRoutePreference(next.route_preference, applyRoom);
+      applyVoiceSnapshot(snap);
+    }
+
+    await applySettingsToBridge(next, prevIn, prevOut);
+    if ($('voiceSettingsModal')) $('voiceSettingsModal').hidden = true;
+    if (app()) app().showToast('语音设置已生效');
+  }
+
+  function isEditableTarget(target) {
+    if (!target) return false;
+    const tag = (target.tagName || '').toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || !!target.isContentEditable;
+  }
+
+  function matchPTTKeyEvent(e) {
+    const key = (voiceSettings.ptt_hotkey || 'V').toLowerCase();
+    const ek = (e.key || '').toLowerCase();
+    if (key === 'alt') return ek === 'alt';
+    if (key === 'capslock') return ek === 'capslock';
+    if (key === 'backquote') return ek === '`' || e.code === 'Backquote';
+    if (key === 'mouse4' || key === 'mouse5') return false;
+    return ek === key;
+  }
+
+  function matchPTTMouseButton(e) {
+    const key = (voiceSettings.ptt_hotkey || '').toLowerCase();
+    if (key === 'mouse4') return e.button === 3;
+    if (key === 'mouse5') return e.button === 4;
+    return false;
+  }
+
+  function isPTTFallbackActive() {
+    return (voiceState.connected || voiceState.local_preview_only) &&
+      voiceSettings.input_mode === 'ptt' &&
+      !voiceState.ptt_supported;
+  }
+
+  function releasePTTFallback() {
+    if (!pttFallbackDown) return;
+    pttFallbackDown = false;
+    if (backend() && typeof backend().SetVoicePTTPressed === 'function') {
+      backend().SetVoicePTTPressed(false);
+    }
+  }
+
+  function handleSliderDragEnd() {
+    if (!draggingSliderPeerID) return;
+    draggingSliderPeerID = null;
+    if (deferredVoiceDrawerRender) {
+      deferredVoiceDrawerRender = false;
+      renderActiveVoiceMembers(true);
+    }
+    if (deferredMemberRender && app()) {
+      deferredMemberRender = false;
+      app().rerenderMembers();
+    }
+  }
+
+  function init() {
+    loadSavedVoiceSettings();
+
+    if ($('refreshVoiceChannelsBtn')) {
+      $('refreshVoiceChannelsBtn').addEventListener('click', refreshLobbyChannels);
+    }
+    if ($('createLobbyVoiceBtn')) {
+      $('createLobbyVoiceBtn').addEventListener('click', function () {
+        const raw = ($('newVoiceRoomTitle') && $('newVoiceRoomTitle').value.trim()) || '';
+        const title = raw || ('临时语音房 #' + Math.floor(100 + Math.random() * 900));
+        const slug = 'custom-' + Math.random().toString(36).slice(2, 8);
+        if ($('newVoiceRoomTitle')) $('newVoiceRoomTitle').value = '';
+        joinVoice('lobby:' + slug, title);
+      });
+    }
+    if ($('roomVoiceToggleBtn')) {
+      $('roomVoiceToggleBtn').addEventListener('click', function () {
+        const st = app() ? app().getStatus() : {};
+        if (!st || !st.room_code) return;
+        if (voiceState.connected && voiceState.channel_id === st.room_code) {
+          leaveVoice();
+        } else {
+          joinVoice(st.room_code, '房间 #' + st.room_code + ' 语音');
+        }
+      });
+    }
+    if ($('voiceLeaveBtn')) $('voiceLeaveBtn').addEventListener('click', leaveVoice);
+    if ($('voiceMuteBtn')) {
+      $('voiceMuteBtn').addEventListener('click', async function () {
+        if (!backend() || typeof backend().SetVoiceMuted !== 'function') return;
+        applyVoiceSnapshot(await backend().SetVoiceMuted(!voiceState.muted));
+      });
+    }
+    if ($('voiceDeafenBtn')) {
+      $('voiceDeafenBtn').addEventListener('click', async function () {
+        if (!backend() || typeof backend().SetVoiceDeafened !== 'function') return;
+        applyVoiceSnapshot(await backend().SetVoiceDeafened(!voiceState.deafened));
+      });
+    }
+    if ($('voiceSettingsBtn')) $('voiceSettingsBtn').addEventListener('click', openVoiceSettingsModal);
+    if ($('voiceRouteBadge')) $('voiceRouteBadge').addEventListener('click', openVoiceSettingsModal);
+    if ($('closeVoiceSettings')) {
+      $('closeVoiceSettings').addEventListener('click', function () { $('voiceSettingsModal').hidden = true; });
+    }
+    if ($('voiceSettingsModal')) {
+      $('voiceSettingsModal').addEventListener('click', function (e) {
+        if (e.target === $('voiceSettingsModal')) $('voiceSettingsModal').hidden = true;
+      });
+    }
+    if ($('refreshAudioDevicesBtn')) $('refreshAudioDevicesBtn').addEventListener('click', refreshAudioDeviceList);
+    if ($('saveVoiceSettingsBtn')) $('saveVoiceSettingsBtn').addEventListener('click', saveVoiceSettings);
+    if ($('voiceVADThreshold')) $('voiceVADThreshold').addEventListener('input', updateVADThresholdUI);
+    if ($('voiceLoopbackCheck')) {
+      $('voiceLoopbackCheck').addEventListener('change', function () {
+        handleLiveLoopbackToggle().catch(function () {});
+      });
+    }
+
+    // Release slider drag lock reliably on mouseup / pointerup / pointercancel.
+    window.addEventListener('mouseup', handleSliderDragEnd);
+    window.addEventListener('pointerup', handleSliderDragEnd);
+    window.addEventListener('pointercancel', handleSliderDragEnd);
+    window.addEventListener('touchend', handleSliderDragEnd);
+
+    // Hot-refresh audio devices when headsets/microphones are plugged or unplugged.
+    if (navigator.mediaDevices) {
+      if (typeof navigator.mediaDevices.addEventListener === 'function') {
+        navigator.mediaDevices.addEventListener('devicechange', refreshAudioDeviceList);
+      } else {
+        navigator.mediaDevices.ondevicechange = refreshAudioDeviceList;
+      }
+    }
+
+    // Window-focused PTT fallback for macOS/Linux (Windows uses native GetAsyncKeyState polling in Go).
+    document.addEventListener('keydown', function (e) {
+      if (e.repeat || isEditableTarget(e.target)) return;
+      if (isPTTFallbackActive() && matchPTTKeyEvent(e)) {
+        pttFallbackDown = true;
+        if (backend() && typeof backend().SetVoicePTTPressed === 'function') {
+          backend().SetVoicePTTPressed(true);
+        }
+      }
+    });
+    document.addEventListener('keyup', function (e) {
+      if (pttFallbackDown && matchPTTKeyEvent(e)) {
+        releasePTTFallback();
+      }
+    });
+    document.addEventListener('mousedown', function (e) {
+      if (isPTTFallbackActive() && matchPTTMouseButton(e)) {
+        e.preventDefault();
+        pttFallbackDown = true;
+        if (backend() && typeof backend().SetVoicePTTPressed === 'function') {
+          backend().SetVoicePTTPressed(true);
+        }
+      }
+    });
+    document.addEventListener('mouseup', function (e) {
+      if (pttFallbackDown && matchPTTMouseButton(e)) {
+        e.preventDefault();
+        releasePTTFallback();
+      }
+    });
+    window.addEventListener('blur', releasePTTFallback);
+
+    if (window.runtime && typeof window.runtime.EventsOn === 'function') {
+      window.runtime.EventsOn('voice:state', applyVoiceSnapshot);
+      window.runtime.EventsOn('voice:levels', applyVoiceSnapshot);
+      window.runtime.EventsOn('voice:route', function (badge) {
+        if (!badge) return;
+        voiceState.route_badge = badge;
+        renderVoiceDock();
+        if (badge.toast_message) {
+          const key = badge.mode + '|' + badge.toast_message;
+          if (key !== lastRouteToastKey) {
+            lastRouteToastKey = key;
+            if (app()) app().showToast(badge.toast_message, badge.mode === 'vps_sfu');
+          }
+        }
+      });
+      window.runtime.EventsOn('voice:roster', function () {
+        if (isLobbyStageVisible()) {
+          refreshLobbyChannels();
+        }
+      });
+    }
+
+    // Sync persisted voiceSettings to Go backend on startup, then fetch initial voice state.
+    if (backend() && typeof backend().SetVoiceSettings === 'function') {
+      backend().SetVoiceSettings(voiceSettings).then(applyVoiceSnapshot).catch(function () {
+        if (backend() && typeof backend().VoiceState === 'function') {
+          backend().VoiceState().then(applyVoiceSnapshot).catch(function () {});
+        }
+      });
+    } else if (backend() && typeof backend().VoiceState === 'function') {
+      backend().VoiceState().then(applyVoiceSnapshot).catch(function () {});
+    }
+
+    setTimeout(function () {
+      if (isLobbyStageVisible()) refreshLobbyChannels();
+    }, 800);
+    lobbyRefreshTimer = setInterval(function () {
+      if (isLobbyStageVisible()) refreshLobbyChannels();
+    }, 8000);
+  }
+
+  let voiceUIInitialized = false;
+  function safeInit() {
+    if (voiceUIInitialized) return;
+    voiceUIInitialized = true;
+    init();
+  }
+
+  window.LPVoiceUI = {
+    init: safeInit,
+    refreshLobbyChannels: refreshLobbyChannels,
+    decorateMemberRow: decorateMemberRow,
+    isDraggingVolumeSlider: function () { return !!draggingSliderPeerID; },
+    markDeferredMemberRender: function () { deferredMemberRender = true; },
+    onRoomStatusChange: function () {
+      renderVoiceDock();
+      renderActiveVoiceMembers(true);
+      if (isLobbyStageVisible()) {
+        refreshLobbyChannels();
+      }
+    }
+  };
+
+  if (window.LPApp) {
+    safeInit();
+  }
+})();

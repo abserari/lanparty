@@ -7,13 +7,17 @@ import (
 	"log"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
+	"github.com/ljyloi/lanparty/internal/agent/shortcut"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
+	"github.com/ljyloi/lanparty/internal/agent/transfer"
 	"github.com/ljyloi/lanparty/internal/agent/tunnel"
+	"github.com/ljyloi/lanparty/internal/agent/voice"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 	"golang.zx2c4.com/wireguard/tun"
 )
@@ -47,6 +51,19 @@ type Agent struct {
 	onBindReady             func(bind *netstack.MagicBind)
 	onEngineReady           func(engine tunnel.Engine)
 	onSignalingReady        func(client *signaling.Client)
+	onShortcutReady         func(mgr *shortcut.Manager)
+	onTransferReady         func(mgr *transfer.Manager)
+	onShortcutChange        func(info shortcut.ShortcutInfo, active bool)
+	onTransferProgress      func(view transfer.TransferView)
+	onTransferOffer         func(offer protocol.TransferOffer)
+	onShelfSync             func(evt protocol.ShelfSyncEvent)
+	onShelfPullRequest      func(req protocol.ShelfPullRequest)
+	onVoiceJoined           func(evt protocol.VoiceJoinedResponse)
+	onVoiceRoster           func(evt protocol.VoiceRosterEvent)
+	onVoiceRoute            func(evt protocol.VoiceRouteUpdate)
+	onVoiceKey              func(evt protocol.VoiceKeyDistribute)
+	onSignalingError        func(ep protocol.ErrorPayload)
+	onRoomClosed            func(roomCode string)
 	onLog                   func(tag, message string)
 }
 
@@ -135,6 +152,77 @@ func WithEngineObserver(fn func(engine tunnel.Engine)) Option {
 func WithSignalingObserver(fn func(client *signaling.Client)) Option {
 	return func(a *Agent) {
 		a.onSignalingReady = fn
+	}
+}
+
+// WithShortcutObserver exposes the room's active on-demand shortcut Manager.
+func WithShortcutObserver(fn func(mgr *shortcut.Manager)) Option {
+	return func(a *Agent) {
+		a.onShortcutReady = fn
+	}
+}
+
+// WithTransferObserver exposes the room's unified file transfer & shelf Manager.
+func WithTransferObserver(fn func(mgr *transfer.Manager)) Option {
+	return func(a *Agent) {
+		a.onTransferReady = fn
+	}
+}
+
+// WithOnShortcutChange registers a callback invoked when an on-demand /32 shortcut mounts or unmounts.
+func WithOnShortcutChange(fn func(info shortcut.ShortcutInfo, active bool)) Option {
+	return func(a *Agent) {
+		a.onShortcutChange = fn
+	}
+}
+
+// WithTransferCallbacks registers UI/telemetry callbacks for direct offers, shelf updates, and progress.
+func WithTransferCallbacks(
+	onProgress func(transfer.TransferView),
+	onOffer func(protocol.TransferOffer),
+	onShelfSync func(protocol.ShelfSyncEvent),
+	onShelfPullReq func(protocol.ShelfPullRequest),
+) Option {
+	return func(a *Agent) {
+		a.onTransferProgress = onProgress
+		a.onTransferOffer = onOffer
+		a.onShelfSync = onShelfSync
+		a.onShelfPullRequest = onShelfPullReq
+	}
+}
+
+// WithVoiceCallbacks registers callbacks for room-scoped voice signaling pushed over the agent WS.
+func WithVoiceCallbacks(
+	onRoster func(protocol.VoiceRosterEvent),
+	onRoute func(protocol.VoiceRouteUpdate),
+	onKey func(protocol.VoiceKeyDistribute),
+) Option {
+	return func(a *Agent) {
+		a.onVoiceRoster = onRoster
+		a.onVoiceRoute = onRoute
+		a.onVoiceKey = onKey
+	}
+}
+
+// WithOnVoiceJoined registers a callback invoked when the server confirms an in-room voice_join.
+func WithOnVoiceJoined(fn func(protocol.VoiceJoinedResponse)) Option {
+	return func(a *Agent) {
+		a.onVoiceJoined = fn
+	}
+}
+
+// WithOnSignalingError registers a callback invoked when the signaling server sends an error payload.
+func WithOnSignalingError(fn func(protocol.ErrorPayload)) Option {
+	return func(a *Agent) {
+		a.onSignalingError = fn
+	}
+}
+
+// WithOnRoomClosed registers a callback invoked when the host permanently closes the game room
+// (allowing the GUI to keep voice alive via VPS SFU failover).
+func WithOnRoomClosed(fn func(roomCode string)) Option {
+	return func(a *Agent) {
+		a.onRoomClosed = fn
 	}
 }
 
@@ -295,9 +383,20 @@ func (a *Agent) Run(ctx context.Context) error {
 		}()
 	}
 
+	var (
+		shortcutMu  sync.RWMutex
+		shortcutMgr *shortcut.Manager
+	)
+
 	bind.SetOnPathChange(func(evt netstack.PathChangeEvent) {
 		log.Printf("[path] peer=%d %s -> %s (addr=%s rtt=%s)",
 			evt.PeerID, evt.OldKind, evt.NewKind, evt.Addr, evt.RTT.Round(time.Millisecond))
+		shortcutMu.RLock()
+		sm := shortcutMgr
+		shortcutMu.RUnlock()
+		if sm != nil {
+			sm.HandlePathChange(evt)
+		}
 		if a.onPathChange != nil {
 			a.onPathChange(evt)
 		}
@@ -536,6 +635,146 @@ func (a *Agent) Run(ctx context.Context) error {
 		syncPeer(p, true)
 	}
 
+	sendActiveSig := func(msgType protocol.MessageType, payload any) error {
+		sigMu.Lock()
+		sig := activeSig
+		sigMu.Unlock()
+		if sig == nil {
+			return errors.New("signaling disconnected")
+		}
+		return sig.Send(msgType, payload)
+	}
+
+	var (
+		rosterMu  sync.RWMutex
+		rosterMap = make(map[uint64]protocol.RoomMember)
+	)
+	updateRosterMap := func(members []protocol.RoomMember) {
+		rosterMu.Lock()
+		rosterMap = make(map[uint64]protocol.RoomMember, len(members))
+		for _, m := range members {
+			rosterMap[m.PeerID] = m
+		}
+		rosterMu.Unlock()
+	}
+	updateRosterMap(joined.Members)
+
+	sm := shortcut.NewManager(shortcut.Config{
+		Bind:   bind,
+		Engine: engine,
+		Send:   sendActiveSig,
+		OnChange: func(info shortcut.ShortcutInfo, active bool) {
+			if active {
+				a.emitLog("shortcut", "已建立临时直连 %s (%s · %s · %dms)",
+					fallbackDash(info.PlayerName), info.VirtualIP, info.PathLabel, info.RTTMs)
+			} else {
+				a.emitLog("shortcut", "已释放临时直连 %s (%s)，回归房主星型路径",
+					fallbackDash(info.PlayerName), info.VirtualIP)
+			}
+			if a.onShortcutChange != nil {
+				a.onShortcutChange(info, active)
+			}
+		},
+	})
+	shortcutMu.Lock()
+	shortcutMgr = sm
+	shortcutMu.Unlock()
+	defer func() {
+		shortcutMu.Lock()
+		shortcutMgr = nil
+		shortcutMu.Unlock()
+		_ = sm.Close()
+	}()
+	if a.onShortcutReady != nil {
+		a.onShortcutReady(sm)
+	}
+
+	tm := transfer.NewManager(transfer.ManagerConfig{
+		LocalPeerID: joined.PeerID,
+		LocalName:   a.cfg.PlayerName,
+		LocalRole:   joined.Role,
+		BindIP:      joined.AssignedIP,
+		Send:        sendActiveSig,
+		Shortcut:    sm,
+		GameProtect: true,
+		PeerName: func(peerID uint64) string {
+			rosterMu.RLock()
+			m, ok := rosterMap[peerID]
+			rosterMu.RUnlock()
+			if ok {
+				return m.PlayerName
+			}
+			return ""
+		},
+		PeerLookup: func(peerID uint64) (protocol.Role, netstack.PathKind, bool) {
+			rosterMu.RLock()
+			m, ok := rosterMap[peerID]
+			rosterMu.RUnlock()
+			if !ok {
+				return "", netstack.PathUnknown, false
+			}
+			var kind netstack.PathKind
+			if cand := bind.PeerPath(peerID); cand != nil {
+				kind = cand.Kind
+			}
+			return m.Role, kind, true
+		},
+		OnProgress:         a.onTransferProgress,
+		OnOffer:            a.onTransferOffer,
+		OnShelfSync:        a.onShelfSync,
+		OnShelfPullRequest: a.onShelfPullRequest,
+	})
+	defer tm.Close()
+	if a.onTransferReady != nil {
+		a.onTransferReady(tm)
+	}
+
+	var hostSFU *voice.HostSFU
+	if a.customTUN == nil && joined.Role == protocol.RoleHost && joined.AssignedIP != "" {
+		bindAddr := net.JoinHostPort(joined.AssignedIP, strconv.Itoa(int(voice.DefaultHostVoicePort)))
+		sfu, sfuErr := voice.NewHostSFU(bindAddr, 0)
+		if sfuErr != nil {
+			sfu, sfuErr = voice.NewHostSFU(net.JoinHostPort(joined.AssignedIP, "0"), 0)
+		}
+		if sfuErr == nil {
+			hostSFU = sfu
+			engine.SetVoicePriorityPort(hostSFU.Port())
+			defer hostSFU.Close()
+			log.Printf("[voice] host SFU listening on %s", hostSFU.Addr())
+			a.emitLog("voice", "房主语音 SFU 已就绪 (%s)", hostSFU.Addr())
+		} else {
+			log.Printf("[voice] host SFU unavailable on %s: %v", joined.AssignedIP, sfuErr)
+		}
+	}
+	updateHostSFUMembers := func(members []protocol.VoiceMember) {
+		if hostSFU == nil {
+			return
+		}
+		memberIPs := make(map[uint64]net.IP, len(members))
+		for _, m := range members {
+			ip := net.ParseIP(strings.TrimSpace(m.VirtualIP))
+			if ip == nil {
+				rosterMu.RLock()
+				if rm, ok := rosterMap[m.PeerID]; ok {
+					ip = net.ParseIP(strings.TrimSpace(rm.VirtualIP))
+				}
+				rosterMu.RUnlock()
+			}
+			memberIPs[m.PeerID] = ip
+		}
+		hostSFU.SetMemberIPs(memberIPs)
+	}
+	reportHostSFU := func(sig *signaling.Client) {
+		if hostSFU == nil || sig == nil {
+			return
+		}
+		_ = sig.Send(protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
+			ChannelID:     joined.RoomCode,
+			HostVoicePort: hostSFU.Port(),
+			Ready:         true,
+		})
+	}
+
 	log.Printf("[agent] ready room=%s role=%s ip=%s peer_id=%d relay=%s",
 		joined.RoomCode, joined.Role, joined.AssignedIP, joined.PeerID, relayTarget)
 
@@ -558,6 +797,14 @@ func (a *Agent) Run(ctx context.Context) error {
 				fallbackDash(evt.Peer.PlayerName), evt.Peer.VirtualIP, formatCandidatesLog(evt.Peer.Candidates))
 		},
 		OnPunchStart: func(evt protocol.PunchStartEvent) {
+			peersMu.Lock()
+			_, isMainPeer := activePeers[evt.TargetID]
+			peersMu.Unlock()
+			if !isMainPeer {
+				// Route Guest<->Guest shortcut punch plans through shortcut.Manager so noRelay guardrail holds.
+				sm.HandlePunchStart(evt)
+				return
+			}
 			strat := string(evt.Strategy)
 			if strat == "" {
 				strat = "standard"
@@ -577,6 +824,14 @@ func (a *Agent) Run(ctx context.Context) error {
 			})
 		},
 		OnRoomRoster: func(evt protocol.RoomRosterEvent) {
+			updateRosterMap(evt.Members)
+			online := make(map[uint64]bool, len(evt.Members))
+			for _, m := range evt.Members {
+				if m.Online {
+					online[m.PeerID] = true
+				}
+			}
+			sm.PruneMissingPeers(online)
 			if a.onRosterChange != nil {
 				a.onRosterChange(evt.Members)
 			}
@@ -584,9 +839,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		OnPeerLeft: func(evt protocol.PeerLeftEvent) {
 			if evt.RoomClosed {
 				log.Printf("[agent] host closed room %s, shutting down tunnel", evt.RoomCode)
+				if a.onRoomClosed != nil {
+					a.onRoomClosed(evt.RoomCode)
+				}
 				cancelRun()
 				return
 			}
+			sm.Teardown(evt.PeerID)
 			bind.RemovePeer(evt.PeerID)
 			peersMu.Lock()
 			delete(activePeers, evt.PeerID)
@@ -597,8 +856,105 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 			log.Printf("[agent] peer left peer_id=%d ip=%s", evt.PeerID, evt.VirtualIP)
 		},
+		OnShortcutSync: func(evt protocol.ShortcutSyncEvent) {
+			peersMu.Lock()
+			_, isMainPeer := activePeers[evt.Peer.PeerID]
+			peersMu.Unlock()
+			if isMainPeer || evt.Peer.Role == protocol.RoleHost || joined.Role == protocol.RoleHost {
+				return
+			}
+			sm.HandleShortcutSync(evt)
+		},
+		OnShortcutTeardown: func(evt protocol.ShortcutTeardown) {
+			target := evt.FromPeerID
+			if target == 0 {
+				target = evt.TargetPeerID
+			}
+			peersMu.Lock()
+			_, isMainPeer := activePeers[target]
+			peersMu.Unlock()
+			if isMainPeer {
+				return
+			}
+			sm.HandleTeardown(evt)
+		},
+		OnTransferOffer: func(evt protocol.TransferOffer) {
+			tm.HandleOffer(evt)
+		},
+		OnTransferAccept: func(evt protocol.TransferAccept) {
+			tm.HandleAccept(evt)
+		},
+		OnTransferReject: func(evt protocol.TransferReject) {
+			tm.HandleReject(evt)
+		},
+		OnTransferReady: func(evt protocol.TransferReady) {
+			tm.HandleReady(evt)
+		},
+		OnTransferCancel: func(evt protocol.TransferCancel) {
+			tm.HandleCancel(evt)
+		},
+		OnTransferDone: func(evt protocol.TransferDone) {
+			tm.HandleTransferDone(evt)
+		},
+		OnShelfSync: func(evt protocol.ShelfSyncEvent) {
+			tm.HandleShelfSync(evt)
+		},
+		OnShelfPullRequest: func(evt protocol.ShelfPullRequest) {
+			tm.HandleShelfPullRequest(evt)
+		},
+		OnShelfPullGrant: func(evt protocol.ShelfPullGrant) {
+			tm.HandleShelfPullGrant(evt)
+		},
+		OnShelfPullDeny: func(evt protocol.ShelfPullDeny) {
+			tm.HandleShelfPullDeny(evt)
+		},
+		OnVoiceJoined: func(evt protocol.VoiceJoinedResponse) {
+			if evt.ChannelID == joined.RoomCode {
+				if evt.Route.HostVoicePort > 0 {
+					engine.SetVoicePriorityPort(evt.Route.HostVoicePort)
+				}
+				if hostSFU != nil {
+					if evt.Route.VPSChannelID != 0 {
+						hostSFU.SetChannelID(evt.Route.VPSChannelID)
+					}
+					updateHostSFUMembers(evt.Members)
+				}
+			}
+			if a.onVoiceJoined != nil {
+				a.onVoiceJoined(evt)
+			}
+		},
+		OnVoiceRoster: func(evt protocol.VoiceRosterEvent) {
+			if hostSFU != nil && evt.ChannelID == joined.RoomCode {
+				updateHostSFUMembers(evt.Members)
+			}
+			if a.onVoiceRoster != nil {
+				a.onVoiceRoster(evt)
+			}
+		},
+		OnVoiceRouteUpdate: func(evt protocol.VoiceRouteUpdate) {
+			if evt.ChannelID == joined.RoomCode {
+				if evt.HostVoicePort > 0 {
+					engine.SetVoicePriorityPort(evt.HostVoicePort)
+				}
+				if hostSFU != nil && evt.VPSChannelID != 0 {
+					hostSFU.SetChannelID(evt.VPSChannelID)
+				}
+			}
+			if a.onVoiceRoute != nil {
+				a.onVoiceRoute(evt)
+			}
+		},
+		OnVoiceKeyDistribute: func(evt protocol.VoiceKeyDistribute) {
+			if a.onVoiceKey != nil {
+				a.onVoiceKey(evt)
+			}
+		},
 		OnError: func(ep protocol.ErrorPayload) {
 			log.Printf("[agent] server error (%s): %s", ep.Code, ep.Message)
+			if a.onSignalingError != nil {
+				a.onSignalingError(ep)
+			}
 		},
 	}
 
@@ -606,6 +962,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		sigMu.Lock()
 		activeSig = sigClient
 		sigMu.Unlock()
+		reportHostSFU(sigClient)
 		if a.onSignalingReady != nil {
 			a.onSignalingReady(sigClient)
 		}
@@ -706,6 +1063,16 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 
 			reconcilePeers(rejoined.Peers)
+			if len(rejoined.Members) > 0 {
+				updateRosterMap(rejoined.Members)
+				online := make(map[uint64]bool, len(rejoined.Members))
+				for _, m := range rejoined.Members {
+					if m.Online {
+						online[m.PeerID] = true
+					}
+				}
+				sm.PruneMissingPeers(online)
+			}
 			if a.onRosterChange != nil && len(rejoined.Members) > 0 {
 				a.onRosterChange(rejoined.Members)
 			}

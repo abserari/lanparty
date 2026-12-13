@@ -28,6 +28,9 @@ func main() {
 	flag.DurationVar(&cfg.ReconnectGrace, "reconnect-grace", cfg.ReconnectGrace, "Grace period to retain disconnected members and host rooms before teardown")
 	flag.IntVar(&cfg.RelayMaxPPS, "relay-max-pps", cfg.RelayMaxPPS, "Per-peer UDP relay packet rate limit (packets/sec, 0 to disable)")
 	flag.IntVar(&cfg.RelayMaxBytesPerSec, "relay-max-bytes-per-sec", cfg.RelayMaxBytesPerSec, "Per-peer UDP relay bandwidth limit (bytes/sec, 0 to disable)")
+	flag.IntVar(&cfg.VoiceMaxPPS, "voice-max-pps", cfg.VoiceMaxPPS, "Per-peer VPS voice SFU packet rate limit (packets/sec, 0 to disable)")
+	flag.IntVar(&cfg.VoiceMaxBytesPerSec, "voice-max-bytes-per-sec", cfg.VoiceMaxBytesPerSec, "Per-peer VPS voice SFU bandwidth limit (bytes/sec, 0 to disable)")
+	flag.IntVar(&cfg.VoiceMaxMembers, "voice-max-members", cfg.VoiceMaxMembers, "Maximum members per voice channel")
 	flag.BoolVar(&showVersion, "version", false, "Print build version and exit")
 	flag.Parse()
 

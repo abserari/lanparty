@@ -18,6 +18,9 @@ const (
 	DefaultReconnectGrace      = 25 * time.Second
 	DefaultRelayMaxPPS         = 2000
 	DefaultRelayMaxBytesPerSec = 4 * 1024 * 1024 // 4 MiB/s (~32 Mbps) per peer
+	DefaultVoiceMaxPPS         = 120             // Independent generous limit for 20ms Opus + FEC bursts
+	DefaultVoiceMaxBytesPerSec = 64 * 1024       // 64 KiB/s (~512 kbps) per voice peer
+	DefaultVoiceMaxMembers     = 32
 	DefaultEchoMaxPPSPerIP     = 40
 	DefaultEchoMaxPPSGlobal    = 600
 )
@@ -40,6 +43,9 @@ type Config struct {
 	ReconnectGrace      time.Duration
 	RelayMaxPPS         int
 	RelayMaxBytesPerSec int
+	VoiceMaxPPS         int
+	VoiceMaxBytesPerSec int
+	VoiceMaxMembers     int
 }
 
 // DefaultConfig returns sensible defaults for a lightweight VPS deployment.
@@ -55,5 +61,8 @@ func DefaultConfig() Config {
 		ReconnectGrace:      DefaultReconnectGrace,
 		RelayMaxPPS:         DefaultRelayMaxPPS,
 		RelayMaxBytesPerSec: DefaultRelayMaxBytesPerSec,
+		VoiceMaxPPS:         DefaultVoiceMaxPPS,
+		VoiceMaxBytesPerSec: DefaultVoiceMaxBytesPerSec,
+		VoiceMaxMembers:     DefaultVoiceMaxMembers,
 	}
 }

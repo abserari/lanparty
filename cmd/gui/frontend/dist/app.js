@@ -413,9 +413,10 @@ function renderTopology(members) {
   let host = currentMembers.find(function (m) { return m.role === 'host'; }) || currentMembers[0];
   const guests = currentMembers.filter(function (m) { return m !== host; });
 
-  const radius = guests.length <= 2 ? 78 : 82;
+  const radius = guests.length <= 2 ? 96 : 82;
+  const startAngle = guests.length === 2 ? Math.PI : (-Math.PI / 2);
   const nodes = guests.map(function (g, i) {
-    const angle = (-Math.PI / 2) + (2 * Math.PI * i) / Math.max(guests.length, 1);
+    const angle = startAngle + (2 * Math.PI * i) / Math.max(guests.length, 1);
     return {
       member: g,
       x: cx + Math.cos(angle) * radius,
@@ -533,6 +534,10 @@ function renderTopology(members) {
     }
     svg.appendChild(g);
   });
+
+  if (window.LPTransferUI && typeof window.LPTransferUI.decorateTopology === 'function') {
+    window.LPTransferUI.decorateTopology(svg, nodes, { cx: cx, cy: cy, host: host });
+  }
 }
 
 function formatRate(bps) {
@@ -611,6 +616,13 @@ function renderMembers(members) {
     trafficEl.textContent = currentMembers.length
       ? ('↑ ' + formatRate(totalTxBps) + '  ↓ ' + formatRate(totalRxBps))
       : '';
+  }
+
+  if (window.LPVoiceUI && typeof window.LPVoiceUI.isDraggingVolumeSlider === 'function' && window.LPVoiceUI.isDraggingVolumeSlider()) {
+    if (typeof window.LPVoiceUI.markDeferredMemberRender === 'function') {
+      window.LPVoiceUI.markDeferredMemberRender();
+    }
+    return;
   }
 
   const tbody = $('membersBody');
@@ -694,9 +706,17 @@ function renderMembers(members) {
         pingVirtualTarget(m.virtual_ip, m.player_name);
       });
       wrap.appendChild(pingBtn);
+
+      if (window.LPTransferUI && typeof window.LPTransferUI.appendSendButton === 'function') {
+        window.LPTransferUI.appendSendButton(wrap, m);
+      }
     }
     trafficTd.appendChild(wrap);
     row.appendChild(trafficTd);
+
+    if (window.LPVoiceUI && typeof window.LPVoiceUI.decorateMemberRow === 'function') {
+      window.LPVoiceUI.decorateMemberRow(row, nameTd, m);
+    }
 
     tbody.appendChild(row);
   });
@@ -1163,6 +1183,9 @@ async function connectSignalingAndRefresh(manual) {
       } else {
         cachedRooms = res.rooms || [];
         renderRooms();
+      }
+      if (window.LPVoiceUI && typeof window.LPVoiceUI.refreshLobbyChannels === 'function') {
+        window.LPVoiceUI.refreshLobbyChannels();
       }
     } else {
       cachedRooms = [];
@@ -1974,6 +1997,8 @@ function init() {
       if ($('settingsModal') && !$('settingsModal').hidden) hideSettingsModal();
       if ($('joinPassModal') && !$('joinPassModal').hidden) hideJoinPassModal();
       if ($('closeGuardModal') && !$('closeGuardModal').hidden) hideCloseGuard();
+      if ($('voiceSettingsModal') && !$('voiceSettingsModal').hidden) $('voiceSettingsModal').hidden = true;
+      if ($('publishShelfModal') && !$('publishShelfModal').hidden) $('publishShelfModal').hidden = true;
     }
   });
 
@@ -1993,7 +2018,34 @@ function init() {
     pingVirtualTarget(currentStatus.host_ip || '10.10.0.1', '房主');
   });
 
-  window.runtime.EventsOn('agent:state', updateStatus);
+  window.LPApp = {
+    backend: backend,
+    getStatus: function () { return currentStatus; },
+    getMembers: function () { return currentMembers; },
+    getServerConfig: function () {
+      return {
+        serverUrl: ($('serverUrl') && $('serverUrl').value.trim()) || ($('quickServerUrl') && $('quickServerUrl').value.trim()) || '',
+        groupSecret: ($('groupSecret') && $('groupSecret').value.trim()) || ($('quickGroupSecret') && $('quickGroupSecret').value.trim()) || '',
+        playerName: ($('playerName') && $('playerName').value.trim()) || 'Player'
+      };
+    },
+    showToast: function (msg, isError) { toast(msg, !isError); },
+    addLog: addLog,
+    formatBytes: formatBytes,
+    formatRate: formatRate,
+    rerenderMembers: function () { renderMembers(currentMembers); },
+    rerenderTopology: function () { renderTopology(currentMembers); }
+  };
+
+  window.runtime.EventsOn('agent:state', function (st) {
+    updateStatus(st);
+    if (window.LPVoiceUI && typeof window.LPVoiceUI.onRoomStatusChange === 'function') {
+      window.LPVoiceUI.onRoomStatusChange(st);
+    }
+    if (window.LPTransferUI && typeof window.LPTransferUI.onRoomStatusChange === 'function') {
+      window.LPTransferUI.onRoomStatusChange(st);
+    }
+  });
   window.runtime.EventsOn('agent:members', renderMembers);
   window.runtime.EventsOn('app:confirm-close', showCloseGuard);
   window.runtime.EventsOn('agent:signaling', function (evt) {
@@ -2015,13 +2067,31 @@ function init() {
     } else {
       addLog('sys', '已退出房间，虚拟局域网已断开');
     }
-    setTimeout(function () { refreshRooms(); }, 300);
+    setTimeout(function () {
+      refreshRooms();
+      if (window.LPVoiceUI && typeof window.LPVoiceUI.refreshLobbyChannels === 'function') {
+        window.LPVoiceUI.refreshLobbyChannels();
+      }
+    }, 300);
   });
+
+  if (window.LPVoiceUI && typeof window.LPVoiceUI.init === 'function') {
+    window.LPVoiceUI.init();
+  }
+  if (window.LPTransferUI && typeof window.LPTransferUI.init === 'function') {
+    window.LPTransferUI.init();
+  }
 
   backend().Status().then(function (st) {
     updateStatus(st);
     if (!st || !st.running) {
       connectSignalingAndRefresh(false);
+    }
+    if (window.LPVoiceUI && typeof window.LPVoiceUI.onRoomStatusChange === 'function') {
+      window.LPVoiceUI.onRoomStatusChange(st);
+    }
+    if (window.LPTransferUI && typeof window.LPTransferUI.onRoomStatusChange === 'function') {
+      window.LPTransferUI.onRoomStatusChange(st);
     }
   }).catch(function () {
     connectSignalingAndRefresh(false);
