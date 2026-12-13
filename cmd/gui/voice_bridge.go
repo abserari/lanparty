@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -172,7 +173,7 @@ func (vs *voiceSession) ensureAudioBridge() (VoiceAudioBridgeInfo, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/audio", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("token") != tok {
+		if subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(tok)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -180,6 +181,7 @@ func (vs *voiceSession) ensureAudioBridge() (VoiceAudioBridgeInfo, error) {
 		if err != nil {
 			return
 		}
+		conn.SetReadLimit(64 * 1024)
 
 		// Ensure only a single /audio WebSocket pumps frames at a time so concurrent reconnects
 		// never race on PullPlaybackPCM() or leak stale goroutines.
@@ -366,6 +368,26 @@ func (a *App) stopPreviewEngine() {
 	}
 }
 
+func (a *App) isActiveVoiceEngine(eng *voice.VoiceEngine) bool {
+	if eng == nil {
+		return false
+	}
+	a.voice.mu.Lock()
+	active := a.voice.engine == eng
+	a.voice.mu.Unlock()
+	return active
+}
+
+func (a *App) isActivePreviewEngine(eng *voice.VoiceEngine) bool {
+	if eng == nil {
+		return false
+	}
+	a.voice.mu.Lock()
+	active := a.voice.previewEngine == eng
+	a.voice.mu.Unlock()
+	return active
+}
+
 func (a *App) ensurePreviewEngine(settings voice.Settings) {
 	a.voice.mu.Lock()
 	if a.voice.engine != nil {
@@ -383,10 +405,14 @@ func (a *App) ensurePreviewEngine(settings voice.Settings) {
 	deafened := a.voice.deafened
 	a.voice.mu.Unlock()
 
-	eng, err := voice.NewEngine(voice.Config{
+	var eng *voice.VoiceEngine
+	var err error
+	eng, err = voice.NewEngine(voice.Config{
 		Settings: settings,
 		OnLevels: func(snap voice.TelemetrySnapshot) {
-			a.emit("voice:levels", snap)
+			if a.isActivePreviewEngine(eng) {
+				a.emit("voice:levels", snap)
+			}
 		},
 	})
 	if err != nil {
@@ -474,6 +500,7 @@ func (a *App) JoinVoiceChannel(req VoiceJoinRequestGUI) (voice.TelemetrySnapshot
 	}
 
 	a.voice.mu.Lock()
+	preGen := a.voice.sessionGen
 	settings := a.voice.settings
 	muted := a.voice.muted
 	deafened := a.voice.deafened
@@ -485,7 +512,7 @@ func (a *App) JoinVoiceChannel(req VoiceJoinRequestGUI) (voice.TelemetrySnapshot
 	if serverURL == "" {
 		return voice.TelemetrySnapshot{}, errors.New("请先连接信令服务器")
 	}
-	return a.joinStandaloneVoiceWithToken(serverURL, groupSecret, channelID, req.Title, playerName, "", kp, settings, muted, deafened, false, 0)
+	return a.joinStandaloneVoiceWithToken(serverURL, groupSecret, channelID, req.Title, playerName, "", kp, settings, muted, deafened, false, preGen)
 }
 
 func (a *App) joinInRoomVoice(
@@ -507,7 +534,9 @@ func (a *App) joinInRoomVoice(
 		engSettings.RoutePreference = "auto"
 	}
 
-	eng, err := voice.NewEngine(voice.Config{
+	var eng *voice.VoiceEngine
+	var err error
+	eng, err = voice.NewEngine(voice.Config{
 		LocalPeerID:  localPeerID,
 		SessionToken: roomBind.SessionToken(),
 		KeyPair:      kp,
@@ -554,10 +583,14 @@ func (a *App) joinInRoomVoice(
 			return b.SendRawToRelay(frame)
 		},
 		OnRouteChange: func(badge voice.RouteBadge) {
-			a.onVoiceRouteBadge(badge)
+			if a.isActiveVoiceEngine(eng) {
+				a.onVoiceRouteBadge(badge)
+			}
 		},
 		OnLevels: func(snap voice.TelemetrySnapshot) {
-			a.emit("voice:levels", snap)
+			if a.isActiveVoiceEngine(eng) {
+				a.emit("voice:levels", snap)
+			}
 		},
 	})
 	if err != nil {
@@ -576,18 +609,25 @@ func (a *App) joinInRoomVoice(
 	runCtx, cancel := context.WithCancel(parent)
 	if err := eng.Start(runCtx); err != nil {
 		cancel()
+		_ = eng.Close()
 		return voice.TelemetrySnapshot{}, err
 	}
 
 	roomBind.SetVoiceHandler(func(kind protocol.PacketKind, src *net.UDPAddr, payload []byte) {
-		eng.HandleInboundUDP(kind, src, payload)
+		if a.isActiveVoiceEngine(eng) {
+			eng.HandleInboundUDP(kind, src, payload)
+		}
 	})
 
 	joinRespCh := make(chan protocol.VoiceJoinedResponse, 1)
 	joinErrCh := make(chan error, 1)
 
 	a.voice.mu.Lock()
+	oldEng := a.voice.engine
+	oldStandalone := a.voice.standalone
+	oldCancel := a.voice.cancelLoop
 	a.voice.sessionGen++
+	myGen := a.voice.sessionGen
 	a.voice.serverURL = serverURL
 	a.voice.groupSecret = groupSecret
 	a.voice.channelID = channelID
@@ -597,11 +637,22 @@ func (a *App) joinInRoomVoice(
 	a.voice.inGameRoom = true
 	a.voice.surviving = false
 	a.voice.engine = eng
+	a.voice.standalone = nil
 	a.voice.cancelLoop = cancel
 	a.voice.joinWaitChannel = channelID
 	a.voice.joinWaitCh = joinRespCh
 	a.voice.joinErrCh = joinErrCh
 	a.voice.mu.Unlock()
+
+	if oldStandalone != nil {
+		_ = oldStandalone.Close()
+	}
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldEng != nil {
+		_ = oldEng.Close()
+	}
 
 	clearWaiters := func() {
 		a.voice.mu.Lock()
@@ -625,7 +676,7 @@ func (a *App) joinInRoomVoice(
 		Deafened:    deafened,
 	}); err != nil {
 		clearWaiters()
-		_ = a.LeaveVoiceChannel()
+		_ = a.leaveVoiceIfGen(myGen)
 		return voice.TelemetrySnapshot{}, err
 	}
 
@@ -634,18 +685,57 @@ func (a *App) joinInRoomVoice(
 
 	select {
 	case <-joinRespCh:
+		// If a non-host guest explicitly prefers VPS relay, keep the server's degraded hint refreshed
+		// before its 30s TTL expires so the room does not silently revert back to Host SFU.
+		if localRole != protocol.RoleHost {
+			a.voice.mu.Lock()
+			wantVPS := a.voice.settings.RoutePreference == "force_vps"
+			a.voice.mu.Unlock()
+			if wantVPS {
+				_ = roomSig.Send(protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
+					ChannelID: channelID,
+					Degraded:  true,
+				})
+			}
+			go func() {
+				ticker := time.NewTicker(15 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-runCtx.Done():
+						return
+					case <-ticker.C:
+						a.voice.mu.Lock()
+						keep := a.voice.sessionGen == myGen && a.voice.engine == eng && a.voice.inGameRoom && a.voice.settings.RoutePreference == "force_vps"
+						a.voice.mu.Unlock()
+						if !keep {
+							continue
+						}
+						a.mu.Lock()
+						sig := a.agentSig
+						a.mu.Unlock()
+						if sig != nil {
+							_ = sig.Send(protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
+								ChannelID: channelID,
+								Degraded:  true,
+							})
+						}
+					}
+				}
+			}()
+		}
 		return eng.Snapshot(), nil
 	case joinErr := <-joinErrCh:
 		clearWaiters()
-		_ = a.LeaveVoiceChannel()
+		_ = a.leaveVoiceIfGen(myGen)
 		return voice.TelemetrySnapshot{}, joinErr
 	case <-runCtx.Done():
 		clearWaiters()
-		_ = a.LeaveVoiceChannel()
+		_ = a.leaveVoiceIfGen(myGen)
 		return voice.TelemetrySnapshot{}, errors.New("加入房间语音已取消")
 	case <-timer.C:
 		clearWaiters()
-		_ = a.LeaveVoiceChannel()
+		_ = a.leaveVoiceIfGen(myGen)
 		return voice.TelemetrySnapshot{}, errors.New("等待房间语音频道响应超时")
 	}
 }
@@ -694,7 +784,8 @@ func (a *App) joinStandaloneVoiceWithToken(
 	var clientMu sync.RWMutex
 	activeClient := client
 
-	eng, err := voice.NewEngine(voice.Config{
+	var eng *voice.VoiceEngine
+	eng, err = voice.NewEngine(voice.Config{
 		LocalPeerID:  joined.PeerID,
 		SessionToken: joined.RelayToken,
 		KeyPair:      kp,
@@ -709,10 +800,14 @@ func (a *App) joinStandaloneVoiceWithToken(
 			return c.Send(msgType, payload)
 		},
 		OnRouteChange: func(badge voice.RouteBadge) {
-			a.onVoiceRouteBadge(badge)
+			if a.isActiveVoiceEngine(eng) {
+				a.onVoiceRouteBadge(badge)
+			}
 		},
 		OnLevels: func(snap voice.TelemetrySnapshot) {
-			a.emit("voice:levels", snap)
+			if a.isActiveVoiceEngine(eng) {
+				a.emit("voice:levels", snap)
+			}
 		},
 	})
 	if err != nil {
@@ -731,6 +826,7 @@ func (a *App) joinStandaloneVoiceWithToken(
 	runCtx, cancel := context.WithCancel(parent)
 	if err := eng.Start(runCtx); err != nil {
 		cancel()
+		_ = eng.Close()
 		_ = client.Close()
 		return voice.TelemetrySnapshot{}, err
 	}
@@ -747,13 +843,16 @@ func (a *App) joinStandaloneVoiceWithToken(
 	// Atomically swap into a.voice (for make-before-break survival, old resources are torn down
 	// ONLY after the new standalone session is fully joined and running!).
 	a.voice.mu.Lock()
-	if makeBeforeBreak && a.voice.sessionGen != expectedGen {
-		// User manually left or switched channels while survival dial was in flight; abort cleanly.
+	if (makeBeforeBreak || expectedGen != 0) && a.voice.sessionGen != expectedGen {
+		// Another voice join/leave occurred while dialing; abort cleanly without clobbering it.
 		a.voice.mu.Unlock()
 		cancel()
 		_ = eng.Close()
 		_ = client.Close()
-		return voice.TelemetrySnapshot{}, errors.New("语音会话已变更，取消生存切换")
+		if makeBeforeBreak {
+			return voice.TelemetrySnapshot{}, errors.New("语音会话已变更，取消生存切换")
+		}
+		return voice.TelemetrySnapshot{}, errors.New("语音会话已变更，取消重复加入")
 	}
 
 	oldEng := a.voice.engine
@@ -801,17 +900,22 @@ func (a *App) joinStandaloneVoiceWithToken(
 		OnVoiceRoster: func(evt protocol.VoiceRosterEvent) {
 			eng.ApplyRoster(evt)
 			a.voice.mu.Lock()
-			if a.voice.engine == eng {
+			active := a.voice.engine == eng
+			if active {
 				a.voice.lastRoster = evt.Members
 			}
 			a.voice.mu.Unlock()
-			a.emit("voice:roster", evt)
-			a.emit("voice:state", eng.Snapshot())
+			if active {
+				a.emit("voice:roster", evt)
+				a.emit("voice:state", eng.Snapshot())
+			}
 		},
 		OnVoiceRouteUpdate: func(evt protocol.VoiceRouteUpdate) {
 			evt.VPSRelayAddr = normalizeRelayAddr(evt.VPSRelayAddr, serverURL)
 			eng.ApplyRouteUpdate(evt)
-			a.emit("voice:state", eng.Snapshot())
+			if a.isActiveVoiceEngine(eng) {
+				a.emit("voice:state", eng.Snapshot())
+			}
 		},
 		OnVoiceKeyDistribute: func(evt protocol.VoiceKeyDistribute) {
 			_ = eng.HandleKeyDistribute(evt)
@@ -929,16 +1033,13 @@ func (a *App) joinStandaloneVoiceWithToken(
 			}
 
 			if !reconnected {
-				a.emit("agent:log", LogEvent{
-					Tag:     "voice",
-					Message: "语音频道信令重连失败，已断开连接",
-				})
-				a.voice.mu.Lock()
-				stillCurrent := a.voice.sessionGen == myGen && a.voice.engine == eng
-				a.voice.mu.Unlock()
-				if stillCurrent {
-					_ = a.LeaveVoiceChannel()
+				if a.isActiveVoiceEngine(eng) {
+					a.emit("agent:log", LogEvent{
+						Tag:     "voice",
+						Message: "语音频道信令重连失败，已断开连接",
+					})
 				}
+				_ = a.leaveVoiceIfGen(myGen)
 				return
 			}
 		}
@@ -1136,7 +1237,7 @@ func (a *App) abortSurvivalCleanup(expectedGen uint64) {
 	}
 	a.voice.mu.Unlock()
 	if shouldLeave {
-		_ = a.LeaveVoiceChannel()
+		_ = a.leaveVoiceIfGen(expectedGen)
 	}
 }
 
@@ -1194,9 +1295,21 @@ func (a *App) onVoiceRouteBadge(badge voice.RouteBadge) {
 	}
 }
 
+func (a *App) leaveVoiceIfGen(expectedGen uint64) error {
+	return a.leaveVoiceInternal(true, expectedGen)
+}
+
 // LeaveVoiceChannel disconnects from the active voice channel without closing the game room.
 func (a *App) LeaveVoiceChannel() error {
+	return a.leaveVoiceInternal(false, 0)
+}
+
+func (a *App) leaveVoiceInternal(checkGen bool, expectedGen uint64) error {
 	a.voice.mu.Lock()
+	if checkGen && a.voice.sessionGen != expectedGen {
+		a.voice.mu.Unlock()
+		return nil
+	}
 	eng := a.voice.engine
 	standalone := a.voice.standalone
 	cancel := a.voice.cancelLoop
@@ -1418,8 +1531,9 @@ func (a *App) SetVoiceSettings(req VoiceSettingsGUI) voice.TelemetrySnapshot {
 }
 
 // SetVoiceRoutePreference switches between "auto" (prefer Host SFU) and "force_vps" (explicit VPS relay).
-// When inside a game room, host changes broadcast MsgVoiceSetPolicy so the whole room switches cleanly
-// together without split-brain; non-hosts report degraded/recovered host status so room voice stays synchronized.
+// When inside a game room, host changes broadcast MsgVoiceSetPolicy when applyRoomPolicy is enabled so the
+// whole room switches cleanly together without split-brain; non-hosts report degraded/recovered host status
+// so room voice stays synchronized.
 func (a *App) SetVoiceRoutePreference(pref string, applyRoomPolicy bool) voice.TelemetrySnapshot {
 	if pref != "force_vps" {
 		pref = "auto"
@@ -1439,14 +1553,27 @@ func (a *App) SetVoiceRoutePreference(pref string, applyRoomPolicy bool) voice.T
 		a.mu.Unlock()
 
 		if isHost {
-			if eng != nil {
-				eng.SetSettings(s)
-			}
-			// Always broadcast room policy as host so the whole room switches together (no split-brain).
-			if sig != nil {
-				_ = sig.Send(protocol.MsgVoiceSetPolicy, protocol.VoiceSetPolicyRequest{
-					ChannelID: chanID,
-					ForceVPS:  pref == "force_vps",
+			if applyRoomPolicy {
+				if eng != nil {
+					eng.SetSettings(s)
+				}
+				if sig != nil {
+					_ = sig.Send(protocol.MsgVoiceSetPolicy, protocol.VoiceSetPolicyRequest{
+						ChannelID: chanID,
+						ForceVPS:  pref == "force_vps",
+					})
+				}
+			} else {
+				// Respect unchecked applyRoomPolicy while keeping the host engine aligned with the
+				// server's room route to prevent host/guest split-brain.
+				if eng != nil {
+					synced := s
+					synced.RoutePreference = "auto"
+					eng.SetSettings(synced)
+				}
+				a.emit("agent:log", LogEvent{
+					Tag:     "voice",
+					Message: "未勾选同步全房策略，当前房间语音继续遵循房间统一路由（避免成员分流）",
 				})
 			}
 		} else {

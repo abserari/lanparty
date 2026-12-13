@@ -330,8 +330,11 @@ func (a *App) OpenTransferFolder(transferID string) error {
 	if dir == "" {
 		return errors.New("该传输任务没有可打开的本地保存目录")
 	}
-	dir = filepath.Clean(dir)
-	info, err := os.Stat(dir)
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("解析保存目录路径失败: %w", err)
+	}
+	info, err := os.Stat(absDir)
 	if err != nil {
 		return fmt.Errorf("保存目录不存在或无法访问: %w", err)
 	}
@@ -341,15 +344,18 @@ func (a *App) OpenTransferFolder(transferID string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("explorer", dir)
+		cmd = exec.Command("explorer", absDir)
 	case "darwin":
-		cmd = exec.Command("open", dir)
+		cmd = exec.Command("open", absDir)
 	default:
-		cmd = exec.Command("xdg-open", dir)
+		cmd = exec.Command("xdg-open", absDir)
 	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("打开目录失败: %w", err)
 	}
+	go func() {
+		_ = cmd.Wait()
+	}()
 	return nil
 }
 

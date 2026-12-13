@@ -408,8 +408,13 @@ func (s *Server) onShelfPullGrant(client *wsClient, env protocol.Envelope) {
 		return
 	}
 	req.ShareID = strings.TrimSpace(req.ShareID)
+	req.TransferToken = strings.TrimSpace(req.TransferToken)
 	if req.ShareID == "" {
 		client.sendError("invalid_input", "share_id is required")
+		return
+	}
+	if req.Port == 0 || req.TransferToken == "" {
+		client.sendError("invalid_input", "port and transfer_token are required")
 		return
 	}
 	if req.TargetPeerID == 0 || req.TargetPeerID == peerID {
@@ -447,8 +452,22 @@ func (s *Server) onShelfPullDeny(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
 	}
+	req.ShareID = strings.TrimSpace(req.ShareID)
+	if req.ShareID == "" {
+		client.sendError("invalid_input", "share_id is required")
+		return
+	}
 	if req.TargetPeerID == 0 || req.TargetPeerID == peerID {
 		client.sendError("invalid_input", "invalid target_peer_id")
+		return
+	}
+	item, found := s.lobby.GetShelfItem(roomCode, req.ShareID)
+	if !found {
+		client.sendError(errorCodeFor(ErrShelfItemNotFound), ErrShelfItemNotFound.Error())
+		return
+	}
+	if item.OwnerPeerID != peerID {
+		client.sendError(errorCodeFor(ErrForbidden), "only the shelf item owner can deny a pull")
 		return
 	}
 	target := s.hub.memberInRoom(roomCode, req.TargetPeerID)
@@ -472,8 +491,31 @@ func (s *Server) onTransferOffer(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
 	}
-	if strings.TrimSpace(req.TransferID) == "" || req.TargetID == 0 || req.TargetID == peerID {
+	req.TransferID = strings.TrimSpace(req.TransferID)
+	req.Name = strings.TrimSpace(req.Name)
+	req.Kind = strings.TrimSpace(req.Kind)
+	req.RootHash = strings.TrimSpace(req.RootHash)
+	if req.TransferID == "" || len(req.TransferID) > maxShareIDLen || req.TargetID == 0 || req.TargetID == peerID {
 		client.sendError("invalid_input", "transfer_id and valid target_peer_id are required")
+		return
+	}
+	if req.Name == "" || len([]rune(req.Name)) > maxShelfNameLen || strings.ContainsAny(req.Name, "/\\") {
+		client.sendError("invalid_input", "invalid transfer name")
+		return
+	}
+	if _, err := roomcrypto.ValidateRelativePath(req.Name); err != nil {
+		client.sendError("invalid_input", "unsafe transfer name")
+		return
+	}
+	if req.Kind == "" {
+		req.Kind = "file"
+	}
+	if req.Kind != "file" && req.Kind != "directory" {
+		client.sendError("invalid_input", "kind must be file or directory")
+		return
+	}
+	if req.TotalBytes < 0 || req.FileCount < 0 || len(req.RootHash) > maxRootHashLen {
+		client.sendError("invalid_input", "invalid transfer offer metadata")
 		return
 	}
 	target := s.hub.memberInRoom(roomCode, req.TargetID)
@@ -559,6 +601,12 @@ func (s *Server) onTransferReady(client *wsClient, env protocol.Envelope) {
 	}
 	if virtIP == "" {
 		client.sendError("invalid_input", "caller has no assigned virtual IP")
+		return
+	}
+	req.TransferID = strings.TrimSpace(req.TransferID)
+	req.TransferToken = strings.TrimSpace(req.TransferToken)
+	if req.TransferID == "" || req.Port == 0 || req.TransferToken == "" {
+		client.sendError("invalid_input", "transfer_id, port, and transfer_token are required")
 		return
 	}
 	if req.TargetID == 0 || req.TargetID == peerID {

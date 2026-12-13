@@ -17,8 +17,10 @@ const (
 	wsWriteTimeout              = 5 * time.Second
 	wsPongWait                  = 45 * time.Second
 	wsPingPeriod                = 20 * time.Second
-	wsSendQueueSize             = 64
+	wsSendQueueSize             = 256
 	wsEndpointUpdateMinInterval = 250 * time.Millisecond
+	wsInboundMsgRateLimit       = 40.0
+	wsInboundMsgBurst           = 80.0
 )
 
 var wsUpgrader = websocket.Upgrader{
@@ -35,6 +37,11 @@ type wsClient struct {
 	sendCh    chan []byte
 	doneCh    chan struct{}
 	closeOnce sync.Once
+
+	// Reader-goroutine-only inbound signaling token bucket (prevents flood-kicking peers).
+	rateTokens       float64
+	rateLastRefill   time.Time
+	lastRateLimitErr time.Time
 
 	mu                 sync.RWMutex
 	roomCode           string
@@ -53,6 +60,24 @@ type wsClient struct {
 	voicePeerID     uint64
 	voiceRelayToken uint64
 	voicePubKey     string
+}
+
+func (c *wsClient) allowInboundMsg(now time.Time) bool {
+	if c.rateLastRefill.IsZero() {
+		c.rateLastRefill = now
+		c.rateTokens = wsInboundMsgBurst
+	} else if elapsed := now.Sub(c.rateLastRefill).Seconds(); elapsed > 0 {
+		c.rateTokens += elapsed * wsInboundMsgRateLimit
+		if c.rateTokens > wsInboundMsgBurst {
+			c.rateTokens = wsInboundMsgBurst
+		}
+		c.rateLastRefill = now
+	}
+	if c.rateTokens < 1 {
+		return false
+	}
+	c.rateTokens -= 1
+	return true
 }
 
 func (c *wsClient) roomIdentity() (roomCode string, peerID uint64, playerName, virtIP string) {
@@ -353,7 +378,16 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		now := time.Now()
+		_ = conn.SetReadDeadline(now.Add(wsPongWait))
+
+		if !client.allowInboundMsg(now) {
+			if client.lastRateLimitErr.IsZero() || now.Sub(client.lastRateLimitErr) >= time.Second {
+				client.lastRateLimitErr = now
+				client.sendError("rate_limited", "signaling message rate limit exceeded")
+			}
+			continue
+		}
 
 		var env protocol.Envelope
 		if err := json.Unmarshal(raw, &env); err != nil {
@@ -528,6 +562,11 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 			replaced.virtIP = ""
 			replaced.wgPubKey = ""
 			replaced.relayToken = 0
+			if replaced.voiceChannelID == req.RoomCode && replaced.voicePeerID == member.PeerID {
+				replaced.voiceChannelID = ""
+				replaced.voicePeerID = 0
+				replaced.voiceRelayToken = 0
+			}
 		}
 		replaced.mu.Unlock()
 		replaced.close()
@@ -585,7 +624,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	}
 
 	if member.Role == protocol.RoleHost {
-		s.onRoomHostOnline(req.RoomCode, member.PeerID, member.VirtualIP)
+		s.onRoomHostOnline(req.RoomCode, member.RoomID, member.PeerID, member.VirtualIP, client)
 	}
 
 	action := "joined"
@@ -630,7 +669,7 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 		return
 	}
 	if role == protocol.RoleHost {
-		s.onRoomHostOffline(roomCode)
+		s.onRoomHostOffline(roomCode, roomID)
 	}
 	if shelfEvt, changed := s.lobby.MarkShelfOwnerOnline(roomCode, peerID, false); changed {
 		s.broadcastShelfSync(roomCode, shelfEvt)
@@ -697,7 +736,7 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 			_ = cl.send(protocol.MsgPeerLeft, leftEvt)
 		}
 		// Keep any active room voice channel alive on VPS SFU until the last voice member leaves.
-		s.onRoomClosedVoice(roomCode)
+		s.onRoomClosedVoice(roomCode, roomID)
 		log.Printf("[signaling] room closed room=%s host_peer=%d", roomCode, peerID)
 		return
 	}

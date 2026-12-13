@@ -854,3 +854,129 @@ func TestRateLimiterDynamicChangeAndPathPolicy(t *testing.T) {
 		t.Fatalf("unexpected VPSRelay policy: %+v", p)
 	}
 }
+
+func TestTransferSecurityHardeningRegressions(t *testing.T) {
+	// 1. ValidateManifest rejects tampered RootHash and multi-entry Kind=="file".
+	srcDir := t.TempDir()
+	fileA := filepath.Join(srcDir, "a.txt")
+	fileB := filepath.Join(srcDir, "b.bin")
+	writeDeterministicFile(t, fileA, 1024, 11, true)
+	writeDeterministicFile(t, fileB, 512<<10, 22, false)
+
+	manifest, err := BuildManifest(context.Background(), "tr_sec", srcDir, 256<<10)
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+	tampered := *manifest
+	tampered.RootHash = strings.Repeat("0", 64)
+	if err := ValidateManifest(&tampered); err == nil {
+		t.Fatalf("ValidateManifest accepted tampered RootHash")
+	}
+	multiFileKind := *manifest
+	multiFileKind.Kind = "file"
+	if err := ValidateManifest(&multiFileKind); err == nil {
+		t.Fatalf("ValidateManifest accepted multi-entry Kind=='file'")
+	}
+
+	// 2. Bait-and-switch: Client.Pull with mismatched ExpectedRootHash rejects before writing anything.
+	srv := NewServer(2)
+	defer srv.Close()
+	if _, err := srv.Serve("127.0.0.1"); err != nil {
+		t.Fatalf("Server.Serve: %v", err)
+	}
+	tok, err := srv.RegisterGrant(Grant{TransferID: "tr_sec", BasePath: srcDir, Manifest: manifest})
+	if err != nil {
+		t.Fatalf("RegisterGrant: %v", err)
+	}
+	destDir := t.TempDir()
+	client := NewClient()
+	_, err = client.Pull(context.Background(), PullOptions{
+		TransferID:       "tr_sec",
+		BaseURL:          srv.BaseURL(),
+		Token:            tok,
+		DestDir:          destDir,
+		ExpectedRootHash: strings.Repeat("f", 64),
+	})
+	if err == nil || !strings.Contains(err.Error(), "root_hash") {
+		t.Fatalf("expected root_hash mismatch error, got %v", err)
+	}
+	if entries, _ := os.ReadDir(destDir); len(entries) != 0 {
+		t.Fatalf("expected empty destDir after bait-and-switch rejection, got %d entries", len(entries))
+	}
+
+	// 3. handleBundle rejects duplicate indices, chunked files, and >256 indices with 400 Bad Request.
+	smallIdx, chunkedIdx := -1, -1
+	for i, e := range manifest.Entries {
+		if e.IsChunked() {
+			chunkedIdx = i
+		} else {
+			smallIdx = i
+		}
+	}
+	if smallIdx < 0 || chunkedIdx < 0 {
+		t.Fatalf("expected both small and chunked entries")
+	}
+	tooMany := make([]int, maxBundleFilesPerReq+1)
+	for i := range tooMany {
+		tooMany[i] = smallIdx
+	}
+	for _, tc := range []struct {
+		name    string
+		indices []int
+	}{
+		{"duplicate_index", []int{smallIdx, smallIdx}},
+		{"chunked_index", []int{chunkedIdx}},
+		{"too_many_indices", tooMany},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(bundleRequest{Files: tc.indices})
+			req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/v1/bundle", bytes.NewReader(body))
+			req.Header.Set(TransferTokenHeader, tok)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("POST /v1/bundle: %v", err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d, want 400", tc.name, resp.StatusCode)
+			}
+		})
+	}
+
+	// 4. Manager.Close() must preserve resume artifacts (.lp-part / .lp-state), unlike explicit CancelTransfer.
+	resumeDir := t.TempDir()
+	partPath := filepath.Join(resumeDir, "big.bin.lp-part")
+	statePath := filepath.Join(resumeDir, "big.bin.lp-state")
+	if err := os.WriteFile(partPath, []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte(`{"done":[true]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(ManagerConfig{
+		LocalPeerID: 2,
+		LocalName:   "Guest",
+		LocalRole:   protocol.RoleGuest,
+		BindIP:      "127.0.0.1",
+		Send:        func(protocol.MessageType, any) error { return nil },
+	})
+	mgr.mu.Lock()
+	mgr.transfers["tr_resume_keep"] = &managedTransfer{
+		view: TransferView{
+			TransferID: "tr_resume_keep",
+			Direction:  "receive",
+			State:      StatePaused,
+			DestDir:    resumeDir,
+		},
+	}
+	mgr.mu.Unlock()
+	mgr.Close()
+
+	if _, err := os.Stat(partPath); err != nil {
+		t.Fatalf("Manager.Close deleted .lp-part resume file: %v", err)
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("Manager.Close deleted .lp-state resume file: %v", err)
+	}
+}

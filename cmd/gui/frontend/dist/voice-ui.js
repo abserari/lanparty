@@ -227,6 +227,9 @@
     activeAEC: true,
     activeDenoise: true,
     activeAGC: true,
+    startGen: 0,
+    reconnectTimer: null,
+    reconnectAttempts: 0,
 
     isRunning() {
       return !!(this.ctx && this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING));
@@ -241,39 +244,103 @@
       }
     },
 
-    async start() {
-      this.stop();
+    _cleanup() {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (this.captureNode) {
+        try {
+          if (this.captureNode.port) this.captureNode.port.onmessage = null;
+          this.captureNode.disconnect();
+        } catch (_) {}
+        this.captureNode = null;
+      }
+      if (this.playbackNode) {
+        try { this.playbackNode.disconnect(); } catch (_) {}
+        this.playbackNode = null;
+      }
+      if (this.silentGain) {
+        try { this.silentGain.disconnect(); } catch (_) {}
+        this.silentGain = null;
+      }
+      if (this.source) {
+        try { this.source.disconnect(); } catch (_) {}
+        this.source = null;
+      }
+      if (this.stream) {
+        this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (_) {} });
+        this.stream = null;
+      }
+      if (this.ws) {
+        try {
+          this.ws.onopen = null;
+          this.ws.onmessage = null;
+          this.ws.onclose = null;
+          this.ws.onerror = null;
+          this.ws.close();
+        } catch (_) {}
+        this.ws = null;
+      }
+      if (this.ctx) {
+        try { this.ctx.close(); } catch (_) {}
+        this.ctx = null;
+      }
+      this.usingWorklet = false;
+      this.pcmAcc = new Float32Array(0);
+    },
+
+    async start(isReconnect) {
+      const gen = ++this.startGen;
+      if (!isReconnect) {
+        this.reconnectAttempts = 0;
+      }
+      this._cleanup();
       if (!backend() || typeof backend().VoiceAudioBridgeURL !== 'function') return;
       try {
         const info = await backend().VoiceAudioBridgeURL();
+        if (gen !== this.startGen) return;
         this.sampleRate = info.sample_rate || 48000;
         this.frameSamples = info.frame_samples || 960;
 
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) return;
-        this.ctx = new AudioCtx({ sampleRate: this.sampleRate, latencyHint: 'interactive' });
-        if (this.ctx.state === 'suspended' && typeof this.ctx.resume === 'function') {
-          await this.ctx.resume().catch(function () {});
+        const ctx = new AudioCtx({ sampleRate: this.sampleRate, latencyHint: 'interactive' });
+        this.ctx = ctx;
+        if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+          await ctx.resume().catch(function () {});
+          if (gen !== this.startGen) {
+            try { ctx.close(); } catch (_) {}
+            return;
+          }
         }
-        if (selectedOutputDeviceId && typeof this.ctx.setSinkId === 'function') {
-          await this.ctx.setSinkId(selectedOutputDeviceId).catch(function () {});
+        if (selectedOutputDeviceId && typeof ctx.setSinkId === 'function') {
+          await ctx.setSinkId(selectedOutputDeviceId).catch(function () {});
+          if (gen !== this.startGen) {
+            try { ctx.close(); } catch (_) {}
+            return;
+          }
         }
 
         // Prefer AudioWorklet via inline Blob URL; fall back cleanly to ScriptProcessorNode if unsupported.
         this.usingWorklet = false;
-        if (this.ctx.audioWorklet && typeof AudioWorkletNode === 'function' && typeof Blob === 'function' && typeof URL !== 'undefined') {
+        if (ctx.audioWorklet && typeof AudioWorkletNode === 'function' && typeof Blob === 'function' && typeof URL !== 'undefined') {
           let blobUrl = '';
           try {
             const blob = new Blob([WORKLET_PROCESSOR_SOURCE], { type: 'application/javascript' });
             blobUrl = URL.createObjectURL(blob);
-            await this.ctx.audioWorklet.addModule(blobUrl);
-            this.playbackNode = new AudioWorkletNode(this.ctx, 'lp-playback-processor', {
+            await ctx.audioWorklet.addModule(blobUrl);
+            if (gen !== this.startGen) {
+              try { ctx.close(); } catch (_) {}
+              return;
+            }
+            this.playbackNode = new AudioWorkletNode(ctx, 'lp-playback-processor', {
               numberOfInputs: 0,
               numberOfOutputs: 1,
               outputChannelCount: [1],
               processorOptions: { sourceRate: this.sampleRate }
             });
-            this.playbackNode.connect(this.ctx.destination);
+            this.playbackNode.connect(ctx.destination);
             this.usingWorklet = true;
           } catch (_) {
             this.usingWorklet = false;
@@ -288,13 +355,42 @@
           }
         }
 
+        if (gen !== this.startGen) {
+          try { ctx.close(); } catch (_) {}
+          return;
+        }
+
         const ws = new WebSocket(info.url);
         ws.binaryType = 'arraybuffer';
         this.ws = ws;
         this.nextPlayTime = 0;
 
+        ws.onopen = () => {
+          if (gen === this.startGen) {
+            this.reconnectAttempts = 0;
+          }
+        };
+
+        ws.onclose = () => {
+          if (gen !== this.startGen || this.ws !== ws) return;
+          const needAudio = !!(voiceState.connected || voiceState.local_preview_only);
+          if (!needAudio) return;
+          if (this.reconnectAttempts >= 5) {
+            if (app()) app().addLog('voice', '本地音频桥接断开且重连失败，请重新加入语音频道');
+            return;
+          }
+          const delay = Math.min(5000, 400 * Math.pow(2, this.reconnectAttempts));
+          this.reconnectAttempts++;
+          this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            if (gen === this.startGen && (voiceState.connected || voiceState.local_preview_only)) {
+              this.start(true);
+            }
+          }, delay);
+        };
+
         ws.onmessage = (ev) => {
-          if (!(ev.data instanceof ArrayBuffer) || !this.ctx) return;
+          if (gen !== this.startGen || !(ev.data instanceof ArrayBuffer) || !this.ctx) return;
           if (this.usingWorklet && this.playbackNode) {
             this.playbackNode.port.postMessage(ev.data, [ev.data]);
             return;
@@ -334,8 +430,12 @@
             audioConstraints.deviceId = { ideal: selectedInputDeviceId };
           }
           try {
-            this.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
-            if (!this.ctx) return;
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+            if (gen !== this.startGen || !this.ctx) {
+              stream.getTracks().forEach(function (t) { try { t.stop(); } catch (_) {} });
+              return;
+            }
+            this.stream = stream;
             this.source = this.ctx.createMediaStreamSource(this.stream);
             const silent = this.ctx.createGain();
             silent.gain.value = 0;
@@ -352,7 +452,7 @@
                 }
               });
               capNode.port.onmessage = (ev) => {
-                if (this.ws && this.ws.readyState === WebSocket.OPEN && ev.data instanceof ArrayBuffer) {
+                if (gen === this.startGen && this.ws && this.ws.readyState === WebSocket.OPEN && ev.data instanceof ArrayBuffer) {
                   this.ws.send(ev.data);
                 }
               };
@@ -367,7 +467,7 @@
               this.pcmAcc = new Float32Array(0);
               const inRate = this.ctx.sampleRate || this.sampleRate;
               proc.onaudioprocess = (e) => {
-                if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+                if (gen !== this.startGen || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
                 const input = e.inputBuffer.getChannelData(0);
                 const resampled = resampleLinear(input, inRate, this.sampleRate);
                 const combined = new Float32Array(this.pcmAcc.length + resampled.length);
@@ -390,48 +490,22 @@
               silent.connect(this.ctx.destination);
             }
           } catch (micErr) {
-            if (app()) app().addLog('voice', '麦克风采集未开启（可正常收听队友语音）：' + (micErr && micErr.message ? micErr.message : micErr));
+            if (gen === this.startGen && app()) {
+              app().addLog('voice', '麦克风采集未开启（可正常收听队友语音）：' + (micErr && micErr.message ? micErr.message : micErr));
+            }
           }
         }
       } catch (err) {
-        if (app()) app().addLog('voice', '音频桥接初始化失败：' + (err && err.message ? err.message : err));
+        if (gen === this.startGen && app()) {
+          app().addLog('voice', '音频桥接初始化失败：' + (err && err.message ? err.message : err));
+        }
       }
     },
 
     stop() {
-      if (this.captureNode) {
-        try {
-          if (this.captureNode.port) this.captureNode.port.onmessage = null;
-          this.captureNode.disconnect();
-        } catch (_) {}
-        this.captureNode = null;
-      }
-      if (this.playbackNode) {
-        try { this.playbackNode.disconnect(); } catch (_) {}
-        this.playbackNode = null;
-      }
-      if (this.silentGain) {
-        try { this.silentGain.disconnect(); } catch (_) {}
-        this.silentGain = null;
-      }
-      if (this.source) {
-        try { this.source.disconnect(); } catch (_) {}
-        this.source = null;
-      }
-      if (this.stream) {
-        this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (_) {} });
-        this.stream = null;
-      }
-      if (this.ws) {
-        try { this.ws.close(); } catch (_) {}
-        this.ws = null;
-      }
-      if (this.ctx) {
-        try { this.ctx.close(); } catch (_) {}
-        this.ctx = null;
-      }
-      this.usingWorklet = false;
-      this.pcmAcc = new Float32Array(0);
+      this.startGen++;
+      this.reconnectAttempts = 0;
+      this._cleanup();
     }
   };
 
@@ -891,12 +965,19 @@
   function applyVoiceSnapshot(snap) {
     if (!snap) return;
     const prevConnected = !!voiceState.connected;
+    const prevChannelID = voiceState.channel_id || '';
     const prevPeersKey = JSON.stringify(Object.keys(peerStateByID).sort());
     voiceState = snap;
     updatePeerLookup(snap.peers);
     renderVoiceDock();
-    renderLobbyVoiceChannels();
+    const nextChannelID = snap.channel_id || '';
+    if (prevConnected !== !!snap.connected || prevChannelID !== nextChannelID) {
+      renderLobbyVoiceChannels();
+    }
     renderActiveVoiceMembers(false);
+    if (!snap.connected && !snap.local_preview_only && audioBridge.isRunning()) {
+      audioBridge.stop();
+    }
     const nextPeersKey = JSON.stringify(Object.keys(peerStateByID).sort());
     if ((prevConnected !== !!snap.connected || prevPeersKey !== nextPeersKey) && app()) {
       app().rerenderMembers();

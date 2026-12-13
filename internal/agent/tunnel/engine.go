@@ -20,6 +20,7 @@ type PeerConfig struct {
 	Endpoint            string
 	AllowedIPs          []string
 	PersistentKeepalive int
+	SkipBroadcastFanout bool
 }
 
 // EngineConfig configures the local user-space WireGuard instance.
@@ -207,7 +208,7 @@ func (e *WireGuardEngine) AddOrUpdatePeer(peer PeerConfig) error {
 	if err := dev.IpcSet(b.String()); err != nil {
 		return fmt.Errorf("apply peer %d config: %w", peer.PeerID, err)
 	}
-	if it != nil && peer.VirtualIP != "" {
+	if it != nil && peer.VirtualIP != "" && !peer.SkipBroadcastFanout {
 		it.AddPeerIP(peer.PublicKeyBase64, peer.VirtualIP)
 	}
 	return nil

@@ -32,6 +32,11 @@ type voiceMemberEntry struct {
 	JoinedAt time.Time
 }
 
+type voiceSurvivalToken struct {
+	Token     string
+	ExpiresAt time.Time
+}
+
 // VoiceChannelState holds the live membership and dual-mode SFU routing state
 // for either a lobby voice channel or a room-scoped voice channel.
 type VoiceChannelState struct {
@@ -40,6 +45,7 @@ type VoiceChannelState struct {
 	IsLobby     bool
 	IsPermanent bool
 	RoomCode    string
+	RoomID      uint64
 	HasPassword bool
 	MaxMembers  int
 	CreatedAt   time.Time
@@ -56,7 +62,7 @@ type VoiceChannelState struct {
 	ForceVPS       bool
 	KeyCoordinator uint64
 
-	SurvivalTokens map[string]time.Time
+	SurvivalTokens map[uint64]voiceSurvivalToken
 	SurviveUntil   time.Time
 	DegradedPeers  map[uint64]time.Time
 }
@@ -79,32 +85,52 @@ func (ch *VoiceChannelState) hasValidSurvivalTokenLocked(tok string, now time.Ti
 	}
 	want := []byte(tok)
 	matched := false
-	for k, exp := range ch.SurvivalTokens {
-		if now.After(exp) {
-			delete(ch.SurvivalTokens, k)
+	for pid, entry := range ch.SurvivalTokens {
+		if now.After(entry.ExpiresAt) {
+			delete(ch.SurvivalTokens, pid)
 			continue
 		}
-		if subtle.ConstantTimeCompare([]byte(k), want) == 1 {
+		if subtle.ConstantTimeCompare([]byte(entry.Token), want) == 1 {
 			matched = true
 		}
 	}
 	return matched
 }
 
-func (ch *VoiceChannelState) issueSurvivalTokenLocked(now time.Time) (string, error) {
+func (ch *VoiceChannelState) issueSurvivalTokenLocked(peerID uint64, now time.Time) (string, error) {
 	tok, err := roomcrypto.RandomTokenHex(16)
 	if err != nil {
 		return "", err
 	}
 	if ch.SurvivalTokens == nil {
-		ch.SurvivalTokens = make(map[string]time.Time)
+		ch.SurvivalTokens = make(map[uint64]voiceSurvivalToken)
 	}
-	for k, exp := range ch.SurvivalTokens {
-		if now.After(exp) {
-			delete(ch.SurvivalTokens, k)
+	for pid, entry := range ch.SurvivalTokens {
+		if now.After(entry.ExpiresAt) {
+			delete(ch.SurvivalTokens, pid)
 		}
 	}
-	ch.SurvivalTokens[tok] = now.Add(voiceSurvivalTokenTTL)
+	maxTokens := ch.MaxMembers * 2
+	if maxTokens < 64 {
+		maxTokens = 64
+	}
+	if _, exists := ch.SurvivalTokens[peerID]; !exists && len(ch.SurvivalTokens) >= maxTokens {
+		var oldestPID uint64
+		var oldestExp time.Time
+		for pid, entry := range ch.SurvivalTokens {
+			if oldestPID == 0 || entry.ExpiresAt.Before(oldestExp) {
+				oldestPID = pid
+				oldestExp = entry.ExpiresAt
+			}
+		}
+		if oldestPID != 0 {
+			delete(ch.SurvivalTokens, oldestPID)
+		}
+	}
+	ch.SurvivalTokens[peerID] = voiceSurvivalToken{
+		Token:     tok,
+		ExpiresAt: now.Add(voiceSurvivalTokenTTL),
+	}
 	return tok, nil
 }
 
@@ -443,6 +469,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 
 	var (
 		roomExists      bool
+		roomID          uint64
 		roomHasPassword bool
 		roomTitle       string
 		roomMaxPlayers  int
@@ -450,7 +477,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		roomHostVirtIP  string
 	)
 	if !isLobby {
-		roomExists, roomHasPassword, roomTitle, roomMaxPlayers, roomHostOnline, roomHostVirtIP = s.lobby.RoomSnapshot(req.ChannelID)
+		roomExists, roomID, roomHasPassword, roomTitle, roomMaxPlayers, roomHostOnline, roomHostVirtIP = s.lobby.RoomSnapshot(req.ChannelID)
 		if roomExists && roomHasPassword && !sameGameRoom {
 			client.sendError(errorCodeFor(ErrInvalidPassword), ErrInvalidPassword.Error())
 			return
@@ -507,18 +534,23 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	relayAddr := s.advertisedRelayAddr()
 
 	var (
-		title         string
-		vpsChannelID  uint64
-		survivalToken string
-		route         protocol.VoiceRouteUpdate
-		routeChanged  bool
-		roster        []protocol.VoiceMember
-		others        []*wsClient
-		joinErr       error
+		title           string
+		vpsChannelID    uint64
+		survivalToken   string
+		route           protocol.VoiceRouteUpdate
+		routeChanged    bool
+		roster          []protocol.VoiceMember
+		others          []*wsClient
+		evictedOld      []evictedVoiceMember
+		evictedOldVPSID uint64
+		joinErr         error
 	)
 
 	now := time.Now()
 	s.voice.mu.Lock()
+	if !isLobby && roomExists && roomID != 0 {
+		evictedOld, evictedOldVPSID = s.detachSupersededRoomVoiceLocked(req.ChannelID, roomID)
+	}
 	ch, exists := s.voice.channels[req.ChannelID]
 	if !exists {
 		if isLobby {
@@ -566,6 +598,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 					IsLobby:        false,
 					IsPermanent:    false,
 					RoomCode:       req.ChannelID,
+					RoomID:         roomID,
 					HasPassword:    roomHasPassword,
 					MaxMembers:     maxMembers,
 					CreatedAt:      now,
@@ -575,7 +608,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 					HostOnline:     roomHostOnline,
 					ActiveHub:      protocol.VoiceHubVPS,
 					Reason:         protocol.VoiceReasonHostOffline,
-					SurvivalTokens: make(map[string]time.Time),
+					SurvivalTokens: make(map[uint64]voiceSurvivalToken),
 					DegradedPeers:  make(map[uint64]time.Time),
 				}
 				s.voice.channels[req.ChannelID] = ch
@@ -599,6 +632,9 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 				ch.HostVoicePort = 0
 				ch.ForceVPS = false
 			}
+			if ch.RoomID == 0 {
+				ch.RoomID = roomID
+			}
 			ch.HasPassword = roomHasPassword
 			ch.HostOnline = roomHostOnline
 			if roomHostVirtIP != "" {
@@ -614,7 +650,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	}
 
 	if joinErr == nil && !isLobby {
-		tok, tokErr := ch.issueSurvivalTokenLocked(now)
+		tok, tokErr := ch.issueSurvivalTokenLocked(peerID, now)
 		if tokErr != nil {
 			joinErr = tokErr
 		} else {
@@ -647,6 +683,10 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	}
 	s.voice.mu.Unlock()
 
+	if len(evictedOld) > 0 {
+		s.finalizeEvictedVoiceMembers(req.ChannelID, evictedOldVPSID, evictedOld)
+	}
+
 	if joinErr != nil {
 		client.sendError(errorCodeFor(joinErr), joinErr.Error())
 		return
@@ -674,16 +714,19 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		Members:       roster,
 	})
 
-	if len(others) > 0 {
+	rosterRecipients := s.roomVoiceRosterRecipients(req.ChannelID, others, peerID)
+	if len(rosterRecipients) > 0 {
 		rosterEvt := protocol.VoiceRosterEvent{
 			ChannelID: req.ChannelID,
 			Members:   roster,
 		}
-		for _, cl := range others {
+		for _, cl := range rosterRecipients {
 			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
-			if routeChanged {
-				_ = cl.send(protocol.MsgVoiceRouteUpdate, route)
-			}
+		}
+	}
+	if routeChanged && len(others) > 0 {
+		for _, cl := range others {
+			_ = cl.send(protocol.MsgVoiceRouteUpdate, route)
 		}
 	}
 
@@ -703,6 +746,7 @@ func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
 	client.mu.Lock()
 	channelID := client.voiceChannelID
 	peerID := client.voicePeerID
+	voiceToken := client.voiceRelayToken
 	roomCode := client.roomCode
 	role := client.role
 	client.voiceChannelID = ""
@@ -715,7 +759,7 @@ func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
 	isRoomHost := hostDisconnecting && role == protocol.RoleHost && roomCode == channelID
 	var roomStillExists bool
 	if !isLobbyChannelID(channelID) {
-		roomStillExists, _, _, _, _, _ = s.lobby.RoomSnapshot(channelID)
+		roomStillExists, _, _, _, _, _, _ = s.lobby.RoomSnapshot(channelID)
 	}
 
 	relayAddr := s.advertisedRelayAddr()
@@ -748,6 +792,7 @@ func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
 				} else {
 					ch.recomputeRouteLocked()
 				}
+				roster = []protocol.VoiceMember{}
 			} else {
 				ch.recomputeRouteLocked()
 				route = ch.routeSnapshotLocked(relayAddr)
@@ -763,21 +808,25 @@ func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
 		return
 	}
 	if vpsChannelID != 0 {
-		s.relay.UnregisterVoiceSession(vpsChannelID, peerID)
+		s.relay.UnregisterVoiceSessionToken(vpsChannelID, peerID, voiceToken)
 	}
 
-	if len(remaining) > 0 {
+	rosterRecipients := s.roomVoiceRosterRecipients(channelID, remaining, peerID)
+	if len(rosterRecipients) > 0 {
 		rosterEvt := protocol.VoiceRosterEvent{
 			ChannelID: channelID,
 			Members:   roster,
 		}
 		// Always deliver updated roster before route update so a newly elected
-		// KeyCoordinator distributes epoch keys against the current member list.
-		for _, cl := range remaining {
+		// KeyCoordinator distributes epoch keys against the current member list
+		// and a non-voice room Host keeps its HostSFU member IP allowlist synced.
+		for _, cl := range rosterRecipients {
 			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
-			if routeChanged {
-				_ = cl.send(protocol.MsgVoiceRouteUpdate, route)
-			}
+		}
+	}
+	if routeChanged && len(remaining) > 0 {
+		for _, cl := range remaining {
+			_ = cl.send(protocol.MsgVoiceRouteUpdate, route)
 		}
 	}
 }
@@ -818,12 +867,13 @@ func (s *Server) onVoiceStateUpdate(client *wsClient, env protocol.Envelope) {
 	}
 	s.voice.mu.Unlock()
 
-	if len(targets) > 0 {
+	rosterRecipients := s.roomVoiceRosterRecipients(channelID, targets, 0)
+	if len(rosterRecipients) > 0 {
 		evt := protocol.VoiceRosterEvent{
 			ChannelID: channelID,
 			Members:   roster,
 		}
-		for _, cl := range targets {
+		for _, cl := range rosterRecipients {
 			_ = cl.send(protocol.MsgVoiceRoster, evt)
 		}
 	}
@@ -917,7 +967,7 @@ func (s *Server) onVoiceSetPolicy(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	exists, hasPassword, roomTitle, maxPlayers, hostOnline, hostVirtIP := s.lobby.RoomSnapshot(channelID)
+	exists, roomID, hasPassword, roomTitle, maxPlayers, hostOnline, hostVirtIP := s.lobby.RoomSnapshot(channelID)
 	if !exists {
 		client.sendError(errorCodeFor(ErrRoomNotFound), ErrRoomNotFound.Error())
 		return
@@ -925,17 +975,26 @@ func (s *Server) onVoiceSetPolicy(client *wsClient, env protocol.Envelope) {
 
 	relayAddr := s.advertisedRelayAddr()
 	var (
-		route   protocol.VoiceRouteUpdate
-		targets []*wsClient
+		route           protocol.VoiceRouteUpdate
+		targets         []*wsClient
+		evictedOld      []evictedVoiceMember
+		evictedOldVPSID uint64
 	)
 
 	s.voice.mu.Lock()
-	ch := s.ensureRoomVoiceChannelLocked(channelID, roomTitle, hasPassword, maxPlayers, hostOnline, hostVirtIP)
+	if roomID != 0 {
+		evictedOld, evictedOldVPSID = s.detachSupersededRoomVoiceLocked(channelID, roomID)
+	}
+	ch := s.ensureRoomVoiceChannelLocked(channelID, roomID, roomTitle, hasPassword, maxPlayers, hostOnline, hostVirtIP)
 	ch.ForceVPS = req.ForceVPS
 	ch.recomputeRouteLocked()
 	route = ch.routeSnapshotLocked(relayAddr)
 	targets = ch.memberClientsLocked(0)
 	s.voice.mu.Unlock()
+
+	if len(evictedOld) > 0 {
+		s.finalizeEvictedVoiceMembers(channelID, evictedOldVPSID, evictedOld)
+	}
 
 	for _, cl := range targets {
 		_ = cl.send(protocol.MsgVoiceRouteUpdate, route)
@@ -951,7 +1010,6 @@ func (s *Server) onVoiceHostStatus(client *wsClient, env protocol.Envelope) {
 
 	client.mu.RLock()
 	roomCode := client.roomCode
-	roomPeerID := client.peerID
 	role := client.role
 	virtIP := client.virtIP
 	voiceChan := client.voiceChannelID
@@ -971,33 +1029,35 @@ func (s *Server) onVoiceHostStatus(client *wsClient, env protocol.Envelope) {
 	}
 
 	isRoomHost := role == protocol.RoleHost && roomCode == channelID
-	isChannelMember := (voiceChan == channelID && voicePeerID != 0) || roomCode == channelID
-	if !isRoomHost && !isChannelMember {
+	isVoiceMember := voiceChan == channelID && voicePeerID != 0
+	if !isRoomHost && !isVoiceMember {
 		client.sendError(errorCodeFor(ErrForbidden), ErrForbidden.Error())
 		return
 	}
 
-	exists, hasPassword, roomTitle, maxPlayers, hostOnline, hostVirtIP := s.lobby.RoomSnapshot(channelID)
+	exists, roomID, hasPassword, roomTitle, maxPlayers, hostOnline, hostVirtIP := s.lobby.RoomSnapshot(channelID)
 	if !exists {
 		client.sendError(errorCodeFor(ErrRoomNotFound), ErrRoomNotFound.Error())
 		return
 	}
 
 	reporterPeerID := voicePeerID
-	if reporterPeerID == 0 {
-		reporterPeerID = roomPeerID
-	}
 
 	relayAddr := s.advertisedRelayAddr()
 	var (
-		route        protocol.VoiceRouteUpdate
-		routeChanged bool
-		targets      []*wsClient
+		route           protocol.VoiceRouteUpdate
+		routeChanged    bool
+		targets         []*wsClient
+		evictedOld      []evictedVoiceMember
+		evictedOldVPSID uint64
 	)
 
 	s.voice.mu.Lock()
 	if isRoomHost {
-		ch := s.ensureRoomVoiceChannelLocked(channelID, roomTitle, hasPassword, maxPlayers, hostOnline, hostVirtIP)
+		if roomID != 0 {
+			evictedOld, evictedOldVPSID = s.detachSupersededRoomVoiceLocked(channelID, roomID)
+		}
+		ch := s.ensureRoomVoiceChannelLocked(channelID, roomID, roomTitle, hasPassword, maxPlayers, hostOnline, hostVirtIP)
 		prevRoute := ch.routeSnapshotLocked(relayAddr)
 		if virtIP != "" {
 			ch.HostVoiceIP = virtIP
@@ -1028,25 +1088,29 @@ func (s *Server) onVoiceHostStatus(client *wsClient, env protocol.Envelope) {
 		routeChanged = route != prevRoute
 		targets = ch.memberClientsLocked(0)
 	} else {
-		if ch, ok := s.voice.channels[channelID]; ok {
-			prevRoute := ch.routeSnapshotLocked(relayAddr)
-			if req.Degraded {
-				if ch.DegradedPeers == nil {
-					ch.DegradedPeers = make(map[uint64]time.Time)
-				}
-				if reporterPeerID != 0 {
+		if ch, ok := s.voice.channels[channelID]; ok && (roomID == 0 || ch.RoomID == 0 || ch.RoomID == roomID) {
+			if _, inCh := ch.Members[reporterPeerID]; inCh {
+				prevRoute := ch.routeSnapshotLocked(relayAddr)
+				if req.Degraded {
+					if ch.DegradedPeers == nil {
+						ch.DegradedPeers = make(map[uint64]time.Time)
+					}
 					ch.DegradedPeers[reporterPeerID] = time.Now()
+				} else {
+					delete(ch.DegradedPeers, reporterPeerID)
 				}
-			} else if reporterPeerID != 0 {
-				delete(ch.DegradedPeers, reporterPeerID)
+				ch.recomputeRouteLocked()
+				route = ch.routeSnapshotLocked(relayAddr)
+				routeChanged = route != prevRoute
+				targets = ch.memberClientsLocked(0)
 			}
-			ch.recomputeRouteLocked()
-			route = ch.routeSnapshotLocked(relayAddr)
-			routeChanged = route != prevRoute
-			targets = ch.memberClientsLocked(0)
 		}
 	}
 	s.voice.mu.Unlock()
+
+	if len(evictedOld) > 0 {
+		s.finalizeEvictedVoiceMembers(channelID, evictedOldVPSID, evictedOld)
+	}
 
 	if routeChanged {
 		for _, cl := range targets {
@@ -1055,8 +1119,79 @@ func (s *Server) onVoiceHostStatus(client *wsClient, env protocol.Envelope) {
 	}
 }
 
-func (s *Server) ensureRoomVoiceChannelLocked(roomCode, title string, hasPassword bool, maxPlayers int, hostOnline bool, hostVirtIP string) *VoiceChannelState {
-	if ch, ok := s.voice.channels[roomCode]; ok {
+type evictedVoiceMember struct {
+	peerID uint64
+	client *wsClient
+}
+
+// detachSupersededRoomVoiceLocked removes a surviving voice channel belonging to a closed
+// previous room instance when a brand-new room reuses the same roomCode, preventing stale
+// members or survival tokens from hijacking the new room's voice channel.
+func (s *Server) detachSupersededRoomVoiceLocked(roomCode string, newRoomID uint64) ([]evictedVoiceMember, uint64) {
+	ch, ok := s.voice.channels[roomCode]
+	if !ok || ch.IsLobby || ch.RoomID == 0 || newRoomID == 0 || ch.RoomID == newRoomID {
+		return nil, 0
+	}
+	vpsID := ch.VPSChannelID
+	evicted := make([]evictedVoiceMember, 0, len(ch.Members))
+	for pid, entry := range ch.Members {
+		evicted = append(evicted, evictedVoiceMember{peerID: pid, client: entry.Client})
+	}
+	clear(ch.Members)
+	clear(ch.SurvivalTokens)
+	clear(ch.DegradedPeers)
+	delete(s.voice.channels, roomCode)
+	return evicted, vpsID
+}
+
+func (s *Server) finalizeEvictedVoiceMembers(channelID string, oldVPSChannelID uint64, evicted []evictedVoiceMember) {
+	for _, ev := range evicted {
+		var tok uint64
+		if ev.client != nil {
+			ev.client.mu.Lock()
+			if ev.client.voiceChannelID == channelID && ev.client.voicePeerID == ev.peerID {
+				tok = ev.client.voiceRelayToken
+				ev.client.voiceChannelID = ""
+			}
+			ev.client.mu.Unlock()
+			ev.client.sendError("channel_superseded", "room was recreated; previous voice channel closed")
+		}
+		if oldVPSChannelID != 0 {
+			s.relay.UnregisterVoiceSessionToken(oldVPSChannelID, ev.peerID, tok)
+		}
+	}
+}
+
+func (s *Server) roomVoiceRosterRecipients(channelID string, members []*wsClient, excludePeerID uint64) []*wsClient {
+	if isLobbyChannelID(channelID) {
+		return members
+	}
+	host := s.hub.hostOf(channelID)
+	if host == nil {
+		return members
+	}
+	host.mu.RLock()
+	hostPeerID := host.peerID
+	host.mu.RUnlock()
+	if excludePeerID != 0 && hostPeerID == excludePeerID {
+		return members
+	}
+	for _, cl := range members {
+		if cl == host {
+			return members
+		}
+	}
+	out := make([]*wsClient, len(members)+1)
+	copy(out, members)
+	out[len(members)] = host
+	return out
+}
+
+func (s *Server) ensureRoomVoiceChannelLocked(roomCode string, roomID uint64, title string, hasPassword bool, maxPlayers int, hostOnline bool, hostVirtIP string) *VoiceChannelState {
+	if ch, ok := s.voice.channels[roomCode]; ok && (roomID == 0 || ch.RoomID == 0 || ch.RoomID == roomID) {
+		if ch.RoomID == 0 && roomID != 0 {
+			ch.RoomID = roomID
+		}
 		ch.HasPassword = hasPassword
 		if hostVirtIP != "" {
 			ch.HostVoiceIP = hostVirtIP
@@ -1079,6 +1214,7 @@ func (s *Server) ensureRoomVoiceChannelLocked(roomCode, title string, hasPasswor
 		IsLobby:        false,
 		IsPermanent:    false,
 		RoomCode:       roomCode,
+		RoomID:         roomID,
 		HasPassword:    hasPassword,
 		MaxMembers:     maxPlayers,
 		CreatedAt:      time.Now(),
@@ -1088,7 +1224,7 @@ func (s *Server) ensureRoomVoiceChannelLocked(roomCode, title string, hasPasswor
 		HostOnline:     hostOnline,
 		ActiveHub:      protocol.VoiceHubVPS,
 		Reason:         protocol.VoiceReasonHostOffline,
-		SurvivalTokens: make(map[string]time.Time),
+		SurvivalTokens: make(map[uint64]voiceSurvivalToken),
 		DegradedPeers:  make(map[uint64]time.Time),
 	}
 	s.voice.channels[roomCode] = ch
@@ -1098,7 +1234,7 @@ func (s *Server) ensureRoomVoiceChannelLocked(roomCode, title string, hasPasswor
 // onRoomHostOffline immediately fails over a room's voice channel to VPS SFU when the
 // game room host disconnects (during grace window or permanently) while keeping all
 // remaining voice members connected.
-func (s *Server) onRoomHostOffline(roomCode string) {
+func (s *Server) onRoomHostOffline(roomCode string, roomID uint64) {
 	if roomCode == "" {
 		return
 	}
@@ -1113,7 +1249,7 @@ func (s *Server) onRoomHostOffline(roomCode string) {
 
 	s.voice.mu.Lock()
 	ch, ok := s.voice.channels[roomCode]
-	if ok && !ch.IsLobby {
+	if ok && !ch.IsLobby && (roomID == 0 || ch.RoomID == 0 || ch.RoomID == roomID) {
 		prevRoute := ch.routeSnapshotLocked(relayAddr)
 		ch.HostOnline = false
 		ch.HostReady = false
@@ -1151,20 +1287,28 @@ func (s *Server) onRoomHostOffline(roomCode string) {
 }
 
 // onRoomHostOnline marks the host back online on an existing room voice channel when
-// the host resumes within the reconnect grace window (or recreates the room).
+// the host resumes within the reconnect grace window, or detaches any stale surviving
+// voice channel when a brand-new room instance reuses the same room code.
 // Actual switching back to VoiceHubHost waits for the host's MsgVoiceHostStatus(Ready=true).
-func (s *Server) onRoomHostOnline(roomCode string, hostPeerID uint64, hostVirtIP string) {
+func (s *Server) onRoomHostOnline(roomCode string, roomID, hostPeerID uint64, hostVirtIP string, hostClient *wsClient) {
 	if roomCode == "" {
 		return
 	}
 	relayAddr := s.advertisedRelayAddr()
 	var (
-		route        protocol.VoiceRouteUpdate
-		routeChanged bool
-		targets      []*wsClient
+		route           protocol.VoiceRouteUpdate
+		routeChanged    bool
+		roster          []protocol.VoiceMember
+		rosterChanged   bool
+		targets         []*wsClient
+		evictedOld      []evictedVoiceMember
+		evictedOldVPSID uint64
 	)
 
 	s.voice.mu.Lock()
+	if roomID != 0 {
+		evictedOld, evictedOldVPSID = s.detachSupersededRoomVoiceLocked(roomCode, roomID)
+	}
 	ch, ok := s.voice.channels[roomCode]
 	if ok && !ch.IsLobby {
 		prevRoute := ch.routeSnapshotLocked(relayAddr)
@@ -1176,20 +1320,44 @@ func (s *Server) onRoomHostOnline(roomCode string, hostPeerID uint64, hostVirtIP
 			ch.HostVoicePort = 0
 			ch.ForceVPS = false
 		}
+		if ch.RoomID == 0 && roomID != 0 {
+			ch.RoomID = roomID
+		}
 		ch.HostOnline = true
 		if hostVirtIP != "" {
 			ch.HostVoiceIP = hostVirtIP
 		}
-		if entry, found := ch.Members[hostPeerID]; found {
+		if entry, found := ch.Members[hostPeerID]; found && !entry.Member.IsHost {
 			entry.Member.IsHost = true
+			rosterChanged = true
 		}
 		ch.recomputeRouteLocked()
 		route = ch.routeSnapshotLocked(relayAddr)
 		routeChanged = route != prevRoute
+		roster = ch.rosterSnapshotLocked()
 		targets = ch.memberClientsLocked(0)
 	}
 	s.voice.mu.Unlock()
 
+	if len(evictedOld) > 0 {
+		s.finalizeEvictedVoiceMembers(roomCode, evictedOldVPSID, evictedOld)
+	}
+
+	if rosterChanged {
+		rosterEvt := protocol.VoiceRosterEvent{
+			ChannelID: roomCode,
+			Members:   roster,
+		}
+		for _, cl := range s.roomVoiceRosterRecipients(roomCode, targets, 0) {
+			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
+		}
+	} else if hostClient != nil && len(roster) > 0 {
+		// Sync active voice roster to a resuming/reconnecting Host so HostSFU allowlist stays populated.
+		_ = hostClient.send(protocol.MsgVoiceRoster, protocol.VoiceRosterEvent{
+			ChannelID: roomCode,
+			Members:   roster,
+		})
+	}
 	if routeChanged {
 		for _, cl := range targets {
 			_ = cl.send(protocol.MsgVoiceRouteUpdate, route)
@@ -1201,11 +1369,11 @@ func (s *Server) onRoomHostOnline(roomCode string, hostPeerID uint64, hostVirtIP
 // the room's voice channel, the channel stays alive on VPS SFU (with a survival grace
 // window so guests reconnecting over standalone WS never hit ErrRoomNotFound);
 // otherwise any empty room voice channel state is garbage-collected once expired.
-func (s *Server) onRoomClosedVoice(roomCode string) {
+func (s *Server) onRoomClosedVoice(roomCode string, roomID uint64) {
 	if roomCode == "" {
 		return
 	}
-	s.onRoomHostOffline(roomCode)
+	s.onRoomHostOffline(roomCode, roomID)
 
 	grace := s.voiceSurvivalGrace
 	if grace <= 0 {
@@ -1219,7 +1387,7 @@ func (s *Server) onRoomClosedVoice(roomCode string) {
 	)
 
 	s.voice.mu.Lock()
-	if ch, ok := s.voice.channels[roomCode]; ok && !ch.IsPermanent {
+	if ch, ok := s.voice.channels[roomCode]; ok && !ch.IsLobby && !ch.IsPermanent && (roomID == 0 || ch.RoomID == 0 || ch.RoomID == roomID) {
 		if len(ch.Members) == 0 {
 			if ch.SurviveUntil.IsZero() || time.Now().After(ch.SurviveUntil) {
 				delete(s.voice.channels, roomCode)
@@ -1241,10 +1409,10 @@ func (s *Server) onRoomClosedVoice(roomCode string) {
 }
 
 func (s *Server) cleanupExpiredVoiceChannel(roomCode string, expected *VoiceChannelState, deadline time.Time) {
-	roomStillExists, _, _, _, _, _ := s.lobby.RoomSnapshot(roomCode)
+	roomStillExists, roomID, _, _, _, _, _ := s.lobby.RoomSnapshot(roomCode)
 
 	s.voice.mu.Lock()
-	if cur, ok := s.voice.channels[roomCode]; ok && cur == expected && !cur.IsPermanent && !roomStillExists && len(cur.Members) == 0 {
+	if cur, ok := s.voice.channels[roomCode]; ok && cur == expected && !cur.IsLobby && !cur.IsPermanent && (!roomStillExists || (roomID != 0 && cur.RoomID != 0 && cur.RoomID != roomID)) && len(cur.Members) == 0 {
 		if cur.SurviveUntil.Equal(deadline) || !time.Now().Before(cur.SurviveUntil) {
 			delete(s.voice.channels, roomCode)
 		}

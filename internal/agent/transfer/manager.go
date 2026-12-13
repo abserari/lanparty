@@ -146,25 +146,31 @@ type localShelfEntry struct {
 	manifest  *Manifest
 }
 
+const (
+	maxPendingOffers   = 64
+	maxPendingPullReqs = 64
+)
+
 type managedTransfer struct {
-	view            TransferView
-	destDir         string
-	saveDir         string
-	baseURL         string
-	token           string
-	shareID         string
-	remotePeerID    uint64
-	incrementalSync bool
-	pausedByUser    bool
-	canceledByUsr   bool
-	grantRetried    bool
-	cancel          context.CancelFunc
-	limiter         *RateLimiter
-	doneCh          chan struct{}
-	doneClosed      bool
-	manifest        *Manifest
-	speed           speedEstimator
-	lastSendEmit    time.Time
+	view             TransferView
+	destDir          string
+	saveDir          string
+	baseURL          string
+	token            string
+	shareID          string
+	expectedRootHash string
+	remotePeerID     uint64
+	incrementalSync  bool
+	pausedByUser     bool
+	canceledByUsr    bool
+	grantRetried     bool
+	cancel           context.CancelFunc
+	limiter          *RateLimiter
+	doneCh           chan struct{}
+	doneClosed       bool
+	manifest         *Manifest
+	speed            speedEstimator
+	lastSendEmit     time.Time
 }
 
 // Manager coordinates Direct 1-to-1 Push/Offer transfers, Room Shared Shelf publishing/pulling,
@@ -437,11 +443,23 @@ func (m *Manager) SendToPeer(ctx context.Context, targetPeerID uint64, localPath
 
 // HandleOffer stores an incoming 1-to-1 TransferOffer and notifies OnOffer.
 func (m *Manager) HandleOffer(offer protocol.TransferOffer) {
-	if offer.TransferID == "" {
+	if offer.TransferID == "" || offer.FromPeerID == 0 {
 		return
 	}
 	m.mu.Lock()
 	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	if _, active := m.transfers[offer.TransferID]; active {
+		m.mu.Unlock()
+		return
+	}
+	if _, dup := m.pendingOffers[offer.TransferID]; dup {
+		m.mu.Unlock()
+		return
+	}
+	if len(m.pendingOffers) >= maxPendingOffers {
 		m.mu.Unlock()
 		return
 	}
@@ -502,12 +520,13 @@ func (m *Manager) AcceptOfferIncremental(transferID, saveDir string, incremental
 		UpdatedAt:  time.Now(),
 	}
 	m.transfers[offer.TransferID] = &managedTransfer{
-		view:            view,
-		destDir:         destDir,
-		saveDir:         saveDir,
-		remotePeerID:    offer.FromPeerID,
-		incrementalSync: incremental,
-		doneCh:          make(chan struct{}),
+		view:             view,
+		destDir:          destDir,
+		saveDir:          saveDir,
+		expectedRootHash: offer.RootHash,
+		remotePeerID:     offer.FromPeerID,
+		incrementalSync:  incremental,
+		doneCh:           make(chan struct{}),
 	}
 	m.mu.Unlock()
 
@@ -552,7 +571,7 @@ func (m *Manager) HandleAccept(evt protocol.TransferAccept) {
 
 	m.mu.Lock()
 	offer, ok := m.outgoingOffers[evt.TransferID]
-	if !ok {
+	if !ok || (evt.FromPeerID != 0 && offer.targetPeerID != 0 && evt.FromPeerID != offer.targetPeerID) {
 		m.mu.Unlock()
 		return
 	}
@@ -598,8 +617,16 @@ func (m *Manager) HandleAccept(evt protocol.TransferAccept) {
 func (m *Manager) HandleReject(evt protocol.TransferReject) {
 	m.mu.Lock()
 	offer, ok := m.outgoingOffers[evt.TransferID]
-	delete(m.outgoingOffers, evt.TransferID)
+	if ok && evt.FromPeerID != 0 && offer.targetPeerID != 0 && evt.FromPeerID != offer.targetPeerID {
+		m.mu.Unlock()
+		return
+	}
 	mt := m.transfers[evt.TransferID]
+	if mt != nil && evt.FromPeerID != 0 && mt.view.PeerID != 0 && evt.FromPeerID != mt.view.PeerID {
+		m.mu.Unlock()
+		return
+	}
+	delete(m.outgoingOffers, evt.TransferID)
 	var view TransferView
 	if mt != nil {
 		mt.view.State = StateCanceled
@@ -626,6 +653,15 @@ func (m *Manager) HandleReady(evt protocol.TransferReady) {
 	if evt.TransferID == "" || evt.VirtualIP == "" || evt.Port == 0 || evt.TransferToken == "" {
 		return
 	}
+	m.mu.Lock()
+	mt, ok := m.transfers[evt.TransferID]
+	if !ok || mt.view.Direction != DirectionReceive || mt.view.Mode != ModeDirect ||
+		(evt.FromPeerID != 0 && mt.remotePeerID != 0 && evt.FromPeerID != mt.remotePeerID) {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
 	ip, allowed := parseAllowedTransferIP(evt.VirtualIP, m.cfg.BindIP)
 	if !allowed {
 		m.failTransfer(evt.TransferID, fmt.Sprintf("rejected non-virtual transfer IP %q", evt.VirtualIP))
@@ -698,8 +734,20 @@ func (m *Manager) HandleCancel(evt protocol.TransferCancel) {
 	m.mu.Lock()
 	mt := m.transfers[evt.TransferID]
 	offer := m.outgoingOffers[evt.TransferID]
+	if mt != nil && evt.FromPeerID != 0 && mt.view.PeerID != 0 && evt.FromPeerID != mt.view.PeerID {
+		m.mu.Unlock()
+		return
+	}
+	if offer != nil && evt.FromPeerID != 0 && offer.targetPeerID != 0 && evt.FromPeerID != offer.targetPeerID {
+		m.mu.Unlock()
+		return
+	}
+	if po, hasPending := m.pendingOffers[evt.TransferID]; hasPending {
+		if evt.FromPeerID == 0 || po.FromPeerID == 0 || evt.FromPeerID == po.FromPeerID {
+			delete(m.pendingOffers, evt.TransferID)
+		}
+	}
 	delete(m.outgoingOffers, evt.TransferID)
-	delete(m.pendingOffers, evt.TransferID)
 
 	var (
 		cancelFn  context.CancelFunc
@@ -902,13 +950,14 @@ func (m *Manager) DownloadFromShelf(shareID, saveDir string, incrementalSync boo
 		UpdatedAt:  time.Now(),
 	}
 	m.transfers[pullID] = &managedTransfer{
-		view:            view,
-		destDir:         destDir,
-		saveDir:         saveDir,
-		shareID:         item.ShareID,
-		remotePeerID:    item.OwnerPeerID,
-		incrementalSync: incrementalSync,
-		doneCh:          make(chan struct{}),
+		view:             view,
+		destDir:          destDir,
+		saveDir:          saveDir,
+		shareID:          item.ShareID,
+		expectedRootHash: item.RootHash,
+		remotePeerID:     item.OwnerPeerID,
+		incrementalSync:  incrementalSync,
+		doneCh:           make(chan struct{}),
 	}
 	m.mu.Unlock()
 
@@ -957,6 +1006,10 @@ func (m *Manager) HandleShelfPullRequest(req protocol.ShelfPullRequest) {
 		return
 	}
 	if entry.item.RequireAck {
+		if _, dup := m.pendingPullReqs[req.PullID]; dup || len(m.pendingPullReqs) >= maxPendingPullReqs {
+			m.mu.Unlock()
+			return
+		}
 		m.pendingPullReqs[req.PullID] = req
 		cb := m.cfg.OnShelfPullRequest
 		m.mu.Unlock()
@@ -1039,6 +1092,16 @@ func (m *Manager) HandleShelfPullGrant(grant protocol.ShelfPullGrant) {
 	if grant.PullID == "" || grant.VirtualIP == "" || grant.Port == 0 || grant.TransferToken == "" {
 		return
 	}
+	m.mu.Lock()
+	mt, ok := m.transfers[grant.PullID]
+	if !ok || mt.view.Direction != DirectionReceive || mt.view.Mode != ModeShelf ||
+		(grant.OwnerPeerID != 0 && mt.remotePeerID != 0 && grant.OwnerPeerID != mt.remotePeerID) ||
+		(grant.ShareID != "" && mt.shareID != "" && grant.ShareID != mt.shareID) {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
 	ip, allowed := parseAllowedTransferIP(grant.VirtualIP, m.cfg.BindIP)
 	if !allowed {
 		m.failTransfer(grant.PullID, fmt.Sprintf("rejected non-virtual transfer IP %q", grant.VirtualIP))
@@ -1050,6 +1113,17 @@ func (m *Manager) HandleShelfPullGrant(grant protocol.ShelfPullGrant) {
 
 // HandleShelfPullDeny marks a requested shelf download as failed/denied.
 func (m *Manager) HandleShelfPullDeny(deny protocol.ShelfPullDeny) {
+	if deny.PullID == "" {
+		return
+	}
+	m.mu.Lock()
+	mt, ok := m.transfers[deny.PullID]
+	if !ok || mt.view.Mode != ModeShelf || (deny.ShareID != "" && mt.shareID != "" && deny.ShareID != mt.shareID) {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
 	reason := deny.Reason
 	if reason == "" {
 		reason = "denied"
@@ -1085,12 +1159,14 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 	pullCtx, cancelPull := context.WithCancel(m.ctx)
 	mt.cancel = cancelPull
 	mt.pausedByUser = false
+	myDoneCh := mt.doneCh
 	destDir := mt.destDir
 	remotePeerID := mt.remotePeerID
 	if remotePeerID == 0 {
 		remotePeerID = mt.view.PeerID
 	}
 	totalBytes := mt.view.TotalBytes
+	expectedRootHash := mt.expectedRootHash
 	userLimit := m.userRateLimit
 	gameProtect := m.gameProtect
 	mode := mt.view.Mode
@@ -1138,7 +1214,7 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 				cleanupTransferTempFiles(destDir, transferID, kind, name, manifest)
 				m.mu.Lock()
 			}
-			closeTransferDoneLocked(mt)
+			closeTransferDoneIfMatchLocked(mt, myDoneCh)
 			m.mu.Unlock()
 			m.emitProgress(finalView)
 			return
@@ -1172,7 +1248,12 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 			if usedShortcut && m.cfg.Shortcut != nil {
 				m.cfg.Shortcut.Touch(remotePeerID)
 				if active, _ := m.cfg.Shortcut.IsDirectActive(remotePeerID); !active {
-					// Direct shortcut dropped mid-transfer -> fall back to Host forwarding & tighten rate limit.
+					// Direct shortcut dropped mid-transfer -> fall back to Host forwarding (or VPS Relay if Host link is relayed).
+					_, fbPathKind, hasPeer := m.lookupPeer(remotePeerID)
+					fallbackRoute := RouteHostForward
+					if hasPeer && fbPathKind == netstack.PathRelay {
+						fallbackRoute = RouteVPSRelay
+					}
 					var (
 						changed  bool
 						newRoute RouteKind
@@ -1181,8 +1262,8 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 					)
 					routeMu.Lock()
 					if currentRoute == RouteShortcutDirect {
-						fbPolicy := PolicyForRoute(RouteHostForward, gp)
-						currentRoute = RouteHostForward
+						fbPolicy := PolicyForRoute(fallbackRoute, gp)
+						currentRoute = fallbackRoute
 						currentBadge = fbPolicy.FullBadge
 						currentWarn = fbPolicy.Warning
 						newRoute, newBadge, newWarn = currentRoute, currentBadge, currentWarn
@@ -1239,13 +1320,18 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 		}
 
 		res, err := m.client.Pull(pullCtx, PullOptions{
-			TransferID:  transferID,
-			BaseURL:     baseURL,
-			Token:       token,
-			DestDir:     destDir,
-			Concurrency: policy.Concurrency,
-			Limiter:     limiter,
-			PathLabel:   policy.FullBadge,
+			TransferID:            transferID,
+			BaseURL:               baseURL,
+			Token:                 token,
+			DestDir:               destDir,
+			Concurrency:           policy.Concurrency,
+			Limiter:               limiter,
+			PathLabel:             policy.FullBadge,
+			ExpectedRootHash:      expectedRootHash,
+			ExpectedKind:          kind,
+			ExpectedName:          name,
+			ExpectedTotalBytes:    totalBytes,
+			HasExpectedTotalBytes: expectedRootHash != "",
 			OnManifest: func(man *Manifest) {
 				m.mu.Lock()
 				mt.manifest = man
@@ -1337,7 +1423,8 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 			case mt.canceledByUsr || errors.Is(err, context.Canceled):
 				mt.view.State = StateCanceled
 				mt.view.Error = ""
-				shouldCleanTmp = true
+				// Only delete resume .lp-part/.lp-state files on explicit cancel, NOT on Manager.Close() shutdown!
+				shouldCleanTmp = mt.canceledByUsr
 			default:
 				mt.view.State = StateFailed
 				mt.view.Error = err.Error()
@@ -1388,7 +1475,7 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 		}
 
 		m.mu.Lock()
-		closeTransferDoneLocked(mt)
+		closeTransferDoneIfMatchLocked(mt, myDoneCh)
 		m.mu.Unlock()
 
 		if sendDone {
@@ -1421,6 +1508,9 @@ func (m *Manager) negotiateRoute(ctx context.Context, transferID string, remoteP
 			if ok && directKind.IsDirect() {
 				return RouteShortcutDirect, PolicyForRoute(RouteShortcutDirect, gameProtect)
 			}
+		}
+		if pathKind == netstack.PathRelay {
+			return RouteVPSRelay, PolicyForRoute(RouteVPSRelay, gameProtect)
 		}
 		return RouteHostForward, PolicyForRoute(RouteHostForward, gameProtect)
 	}
@@ -1797,6 +1887,13 @@ func (m *Manager) emitProgress(view TransferView) {
 func closeTransferDoneLocked(mt *managedTransfer) {
 	if mt != nil && !mt.doneClosed && mt.doneCh != nil {
 		close(mt.doneCh)
+		mt.doneClosed = true
+	}
+}
+
+func closeTransferDoneIfMatchLocked(mt *managedTransfer, ch chan struct{}) {
+	if mt != nil && mt.doneCh == ch && !mt.doneClosed && ch != nil {
+		close(ch)
 		mt.doneClosed = true
 	}
 }

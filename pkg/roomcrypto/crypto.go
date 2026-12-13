@@ -28,6 +28,8 @@ var (
 	ErrUnknownEpoch     = errors.New("unknown voice key epoch")
 	ErrDecryptFailed    = errors.New("aead decryption failed")
 	ErrInvalidNonceSize = errors.New("invalid nonce length")
+	ErrReplayedFrame    = errors.New("replayed voice frame")
+	ErrEpochConflict    = errors.New("conflicting key for existing voice epoch")
 )
 
 // KeyPair is a Curve25519 key pair used for voice E2EE key distribution
@@ -102,13 +104,38 @@ func RandomTokenHex(nBytes int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func derivePairwiseKey(priv, peerPub [KeySize]byte, contextInfo string) ([KeySize]byte, error) {
+func derivePublicKey(priv [KeySize]byte) ([KeySize]byte, error) {
+	var pub [KeySize]byte
+	raw, err := curve25519.X25519(priv[:], curve25519.Basepoint)
+	if err != nil {
+		return pub, fmt.Errorf("derive x25519 public key: %w", err)
+	}
+	copy(pub[:], raw)
+	return pub, nil
+}
+
+func directionalKeyAAD(senderPub, recipientPub [KeySize]byte, contextInfo string) []byte {
+	aad := make([]byte, 0, len(contextInfo)+1+KeySize*2)
+	aad = append(aad, contextInfo...)
+	aad = append(aad, ':')
+	aad = append(aad, senderPub[:]...)
+	aad = append(aad, recipientPub[:]...)
+	return aad
+}
+
+func derivePairwiseKey(priv, peerPub, senderPub, recipientPub [KeySize]byte, contextInfo string) ([KeySize]byte, error) {
 	var out [KeySize]byte
 	shared, err := curve25519.X25519(priv[:], peerPub[:])
 	if err != nil {
 		return out, fmt.Errorf("x25519 key agreement: %w", err)
 	}
-	r := hkdf.New(sha256.New, shared, nil, []byte("lanparty-roomcrypto-v1:"+contextInfo))
+	info := make([]byte, 0, len("lanparty-roomcrypto-v2:")+len(contextInfo)+1+KeySize*2)
+	info = append(info, "lanparty-roomcrypto-v2:"...)
+	info = append(info, contextInfo...)
+	info = append(info, ':')
+	info = append(info, senderPub[:]...)
+	info = append(info, recipientPub[:]...)
+	r := hkdf.New(sha256.New, shared, nil, info)
 	if _, err := io.ReadFull(r, out[:]); err != nil {
 		return out, fmt.Errorf("hkdf derive: %w", err)
 	}
@@ -116,9 +143,14 @@ func derivePairwiseKey(priv, peerPub [KeySize]byte, contextInfo string) ([KeySiz
 }
 
 // SealKey encrypts a 32-byte room key for recipientPub using X25519 + HKDF-SHA256 + ChaCha20-Poly1305.
-// The contextInfo (e.g. channelID + epoch) is bound as AAD to prevent cross-channel replay.
+// Both contextInfo (e.g. channelID + epoch) and directional senderPub || recipientPub are bound
+// into HKDF info and AEAD AAD to prevent cross-channel replay and reflection attacks.
 func SealKey(senderPriv, recipientPub, roomKey [KeySize]byte, contextInfo string) (nonceB64, sealedB64 string, err error) {
-	pwKey, err := derivePairwiseKey(senderPriv, recipientPub, contextInfo)
+	senderPub, err := derivePublicKey(senderPriv)
+	if err != nil {
+		return "", "", err
+	}
+	pwKey, err := derivePairwiseKey(senderPriv, recipientPub, senderPub, recipientPub, contextInfo)
 	if err != nil {
 		return "", "", err
 	}
@@ -130,7 +162,8 @@ func SealKey(senderPriv, recipientPub, roomKey [KeySize]byte, contextInfo string
 	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
 		return "", "", err
 	}
-	ct := aead.Seal(nil, nonce[:], roomKey[:], []byte(contextInfo))
+	aad := directionalKeyAAD(senderPub, recipientPub, contextInfo)
+	ct := aead.Seal(nil, nonce[:], roomKey[:], aad)
 	return base64.StdEncoding.EncodeToString(nonce[:]), base64.StdEncoding.EncodeToString(ct), nil
 }
 
@@ -145,7 +178,11 @@ func OpenKey(recipientPriv, senderPub [KeySize]byte, nonceB64, sealedB64, contex
 	if err != nil {
 		return roomKey, ErrDecryptFailed
 	}
-	pwKey, err := derivePairwiseKey(recipientPriv, senderPub, contextInfo)
+	recipientPub, err := derivePublicKey(recipientPriv)
+	if err != nil {
+		return roomKey, err
+	}
+	pwKey, err := derivePairwiseKey(recipientPriv, senderPub, senderPub, recipientPub, contextInfo)
 	if err != nil {
 		return roomKey, err
 	}
@@ -153,7 +190,8 @@ func OpenKey(recipientPriv, senderPub [KeySize]byte, nonceB64, sealedB64, contex
 	if err != nil {
 		return roomKey, err
 	}
-	plain, err := aead.Open(nil, nonce, ct, []byte(contextInfo))
+	aad := directionalKeyAAD(senderPub, recipientPub, contextInfo)
+	plain, err := aead.Open(nil, nonce, ct, aad)
 	if err != nil || len(plain) != KeySize {
 		return roomKey, ErrDecryptFailed
 	}
@@ -161,17 +199,64 @@ func OpenKey(recipientPriv, senderPub [KeySize]byte, nonceB64, sealedB64, contex
 	return roomKey, nil
 }
 
+type voiceReplayKey struct {
+	sender uint64
+	epoch  uint16
+}
+
+type voiceReplayWindow struct {
+	initialized bool
+	maxSeq      uint16
+	bitmap      uint64
+}
+
+func (w *voiceReplayWindow) checkAndUpdate(seq uint16) bool {
+	if !w.initialized {
+		w.initialized = true
+		w.maxSeq = seq
+		w.bitmap = 1
+		return true
+	}
+	diff := int16(seq - w.maxSeq)
+	if diff > 0 {
+		shift := uint(diff)
+		if shift >= 64 {
+			w.bitmap = 1
+		} else {
+			w.bitmap = (w.bitmap << shift) | 1
+		}
+		w.maxSeq = seq
+		return true
+	}
+	if diff == 0 {
+		return false
+	}
+	age := uint(-diff)
+	if age >= 64 {
+		return false
+	}
+	bit := uint64(1) << age
+	if w.bitmap&bit != 0 {
+		return false
+	}
+	w.bitmap |= bit
+	return true
+}
+
+const maxVoiceReplayEntries = 2048
+
 // VoiceCipher manages epoch-keyed ChaCha20-Poly1305 encryption for room voice frames.
 // Retaining recent previous epochs briefly avoids glitches during key rotation while expiring
-// superseded epochs after a short grace window so departed peers lose decryption access quickly.
+// superseded epochs after a short monotonic grace window so departed peers lose decryption access quickly.
 type VoiceCipher struct {
 	mu               sync.RWMutex
 	currentEpoch     uint16
 	hasEpoch         bool
 	aeads            map[uint16]cipher.AEAD
 	keys             map[uint16][KeySize]byte
-	supersededExpiry map[uint16]int64 // unix nanos when a superseded epoch expires
-	graceNanos       int64
+	supersededExpiry map[uint16]time.Time
+	replay           map[voiceReplayKey]*voiceReplayWindow
+	graceDuration    time.Duration
 }
 
 // NewVoiceCipher constructs an empty VoiceCipher ready for epoch keys.
@@ -179,8 +264,9 @@ func NewVoiceCipher() *VoiceCipher {
 	return &VoiceCipher{
 		aeads:            make(map[uint16]cipher.AEAD),
 		keys:             make(map[uint16][KeySize]byte),
-		supersededExpiry: make(map[uint16]int64),
-		graceNanos:       int64(5 * 1e9), // 5s transition grace for in-flight packets during rotation
+		supersededExpiry: make(map[uint16]time.Time),
+		replay:           make(map[voiceReplayKey]*voiceReplayWindow),
+		graceDuration:    5 * time.Second, // 5s transition grace for in-flight packets during rotation
 	}
 }
 
@@ -191,38 +277,67 @@ func epochAhead(candidate, current uint16) bool {
 	return uint16(candidate-current) < 0x8000
 }
 
+func (vc *VoiceCipher) purgeEpochLocked(ep uint16) {
+	delete(vc.aeads, ep)
+	delete(vc.keys, ep)
+	delete(vc.supersededExpiry, ep)
+	for rk := range vc.replay {
+		if rk.epoch == ep {
+			delete(vc.replay, rk)
+		}
+	}
+}
+
 // SetEpochKey installs a 32-byte symmetric key for the given epoch and promotes it
 // to the active send epoch when it is the first epoch or ahead of currentEpoch (wrap-safe).
+// Re-installing an existing epoch with a different key is rejected to prevent key-collision
+// or downgrade tampering, and re-installing an already-superseded epoch never extends its expiry.
 func (vc *VoiceCipher) SetEpochKey(epoch uint16, key [KeySize]byte) error {
 	aead, err := chacha20poly1305.New(key[:])
 	if err != nil {
 		return err
 	}
-	now := time.Now().UnixNano()
+	now := time.Now()
 	vc.mu.Lock()
 	defer vc.mu.Unlock()
+
+	if existing, exists := vc.keys[epoch]; exists {
+		if existing != key {
+			return ErrEpochConflict
+		}
+		return nil
+	}
+
+	if vc.hasEpoch && !epochAhead(epoch, vc.currentEpoch) {
+		// Reject stale epochs outside the retention window.
+		if uint16(vc.currentEpoch-epoch) > 3 {
+			return ErrUnknownEpoch
+		}
+		vc.aeads[epoch] = aead
+		vc.keys[epoch] = key
+		vc.supersededExpiry[epoch] = now.Add(vc.graceDuration)
+		return nil
+	}
+
 	vc.aeads[epoch] = aead
 	vc.keys[epoch] = key
 	delete(vc.supersededExpiry, epoch)
 
-	if !vc.hasEpoch || epoch == vc.currentEpoch || epochAhead(epoch, vc.currentEpoch) {
-		prev := vc.currentEpoch
-		hadPrev := vc.hasEpoch
-		vc.currentEpoch = epoch
-		vc.hasEpoch = true
-		if hadPrev && prev != epoch {
-			vc.supersededExpiry[prev] = now + vc.graceNanos
-		}
+	prev := vc.currentEpoch
+	hadPrev := vc.hasEpoch
+	vc.currentEpoch = epoch
+	vc.hasEpoch = true
+	if hadPrev && prev != epoch {
+		vc.supersededExpiry[prev] = now.Add(vc.graceDuration)
 	}
+
 	// Wrap-safe retention of at most 4 recent epochs to prevent unbounded memory growth.
 	for ep := range vc.aeads {
 		if ep == vc.currentEpoch {
 			continue
 		}
 		if uint16(vc.currentEpoch-ep) > 3 {
-			delete(vc.aeads, ep)
-			delete(vc.keys, ep)
-			delete(vc.supersededExpiry, ep)
+			vc.purgeEpochLocked(ep)
 		}
 	}
 	return nil
@@ -277,9 +392,10 @@ func (vc *VoiceCipher) EncryptVoice(channelID, senderPeerID uint64, seq uint16, 
 	return epoch, aead.Seal(nil, nonce[:], plaintext, aad[:]), nil
 }
 
-// DecryptVoice opens an encrypted voice frame payload for the given epoch and metadata.
+// DecryptVoice opens an encrypted voice frame payload for the given epoch and metadata,
+// rejecting expired epochs and replayed/duplicate (sender, epoch, seq) frames.
 func (vc *VoiceCipher) DecryptVoice(channelID, senderPeerID uint64, epoch, seq uint16, timestamp uint32, flags uint16, ciphertext []byte) ([]byte, error) {
-	now := time.Now().UnixNano()
+	now := time.Now()
 	vc.mu.RLock()
 	aead := vc.aeads[epoch]
 	exp, hasExp := vc.supersededExpiry[epoch]
@@ -287,12 +403,10 @@ func (vc *VoiceCipher) DecryptVoice(channelID, senderPeerID uint64, epoch, seq u
 	if aead == nil {
 		return nil, ErrUnknownEpoch
 	}
-	if hasExp && now > exp {
+	if hasExp && now.After(exp) {
 		vc.mu.Lock()
-		if curExp, ok := vc.supersededExpiry[epoch]; ok && now > curExp && epoch != vc.currentEpoch {
-			delete(vc.aeads, epoch)
-			delete(vc.keys, epoch)
-			delete(vc.supersededExpiry, epoch)
+		if curExp, ok := vc.supersededExpiry[epoch]; ok && now.After(curExp) && epoch != vc.currentEpoch {
+			vc.purgeEpochLocked(epoch)
 		}
 		vc.mu.Unlock()
 		return nil, ErrUnknownEpoch
@@ -301,6 +415,35 @@ func (vc *VoiceCipher) DecryptVoice(channelID, senderPeerID uint64, epoch, seq u
 	plain, err := aead.Open(nil, nonce[:], ciphertext, aad[:])
 	if err != nil {
 		return nil, ErrDecryptFailed
+	}
+
+	// Update per-(sender, epoch) anti-replay window only after AEAD authentication succeeds.
+	rk := voiceReplayKey{sender: senderPeerID, epoch: epoch}
+	vc.mu.Lock()
+	if _, stillValid := vc.aeads[epoch]; !stillValid {
+		vc.mu.Unlock()
+		return nil, ErrUnknownEpoch
+	}
+	w := vc.replay[rk]
+	if w == nil {
+		if len(vc.replay) >= maxVoiceReplayEntries {
+			// Evict stale entries not belonging to the current epoch first.
+			for k := range vc.replay {
+				if k.epoch != vc.currentEpoch {
+					delete(vc.replay, k)
+				}
+			}
+			if len(vc.replay) >= maxVoiceReplayEntries {
+				clear(vc.replay)
+			}
+		}
+		w = &voiceReplayWindow{}
+		vc.replay[rk] = w
+	}
+	ok := w.checkAndUpdate(seq)
+	vc.mu.Unlock()
+	if !ok {
+		return nil, ErrReplayedFrame
 	}
 	return plain, nil
 }

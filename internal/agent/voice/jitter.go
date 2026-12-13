@@ -73,6 +73,10 @@ type JitterBuffer struct {
 	lossWinLen  int
 	lossWinLost int
 
+	// Discontinuity detection for non-empty buffers (e.g. sender rejoin with new random txSeq).
+	jumpCandidateSeq   uint16
+	jumpCandidateCount int
+
 	// Smooth fade-out PLC state.
 	lastGoodPCM       []int16
 	consecutiveMisses int
@@ -98,6 +102,8 @@ func (jb *JitterBuffer) Reset() {
 	jb.hasPrevTransit = false
 	jb.prevTransitMs = 0
 	jb.jitterMs = 0
+	jb.jumpCandidateSeq = 0
+	jb.jumpCandidateCount = 0
 	jb.lastGoodPCM = nil
 	jb.consecutiveMisses = 0
 }
@@ -139,32 +145,51 @@ func (jb *JitterBuffer) Push(pkt JitterPacket, arrival time.Time) {
 	}
 	jb.targetFrames = desired
 
-	// 2. First packet or large sequence discontinuity (new talkspurt).
+	// 2. First packet or large sequence discontinuity (new talkspurt or sender rejoin).
 	if !jb.initialized {
 		jb.initialized = true
 		jb.nextSeq = pkt.Seq
 		jb.highestSeq = pkt.Seq
 		jb.primed = false
 		jb.primeWaits = 0
+		jb.jumpCandidateCount = 0
 		jb.packets[pkt.Seq] = cloneJitterPacket(pkt)
 		jb.receivedTotal++
 		jb.recordOutcomeLocked(true)
 		return
 	}
 
-	// If buffer has been idle and a fresh talkspurt jumps far ahead, resynchronize playout cursor.
 	deltaFromNext := seqDiff(pkt.Seq, jb.nextSeq)
-	if len(jb.packets) == 0 && (deltaFromNext > 25 || deltaFromNext < -25) {
-		jb.nextSeq = pkt.Seq
-		jb.highestSeq = pkt.Seq
-		jb.primed = false
-		jb.primeWaits = 0
-		jb.consecutiveMisses = 0
-		jb.packets[pkt.Seq] = cloneJitterPacket(pkt)
-		jb.receivedTotal++
-		jb.recordOutcomeLocked(true)
-		return
+	if deltaFromNext > 25 || deltaFromNext < -25 {
+		// Resync immediately when idle; when buffered packets remain, require 2 consecutive
+		// packets near the new sequence cursor so a single stray packet cannot disrupt playout,
+		// while a sender reconnecting with a freshly randomized txSeq resyncs within 40ms.
+		shouldResync := len(jb.packets) == 0
+		if !shouldResync {
+			jumpDelta := seqDiff(pkt.Seq, jb.jumpCandidateSeq)
+			if jb.jumpCandidateCount > 0 && jumpDelta >= -4 && jumpDelta <= 4 {
+				shouldResync = true
+			} else {
+				jb.jumpCandidateSeq = pkt.Seq
+				jb.jumpCandidateCount = 1
+				return
+			}
+		}
+		if shouldResync {
+			clear(jb.packets)
+			jb.nextSeq = pkt.Seq
+			jb.highestSeq = pkt.Seq
+			jb.primed = false
+			jb.primeWaits = 0
+			jb.consecutiveMisses = 0
+			jb.jumpCandidateCount = 0
+			jb.packets[pkt.Seq] = cloneJitterPacket(pkt)
+			jb.receivedTotal++
+			jb.recordOutcomeLocked(true)
+			return
+		}
 	}
+	jb.jumpCandidateCount = 0
 
 	// Drop packets that arrived strictly too late (already played out).
 	if deltaFromNext < 0 {
@@ -185,9 +210,26 @@ func (jb *JitterBuffer) Push(pkt JitterPacket, arrival time.Time) {
 	}
 
 	// Prevent unbounded latency buildup if producer bursts ahead of consumer.
+	// Evict the earliest buffered sequence directly in O(len(packets)) rather than stepping nextSeq++ linearly.
 	for len(jb.packets) > maxJitterFrames+2 {
-		delete(jb.packets, jb.nextSeq)
-		jb.nextSeq++
+		var (
+			found    bool
+			earliest uint16
+			minDelta int32
+		)
+		for seq := range jb.packets {
+			d := seqDiff(seq, jb.nextSeq)
+			if !found || d < minDelta {
+				found = true
+				earliest = seq
+				minDelta = d
+			}
+		}
+		if !found {
+			break
+		}
+		delete(jb.packets, earliest)
+		jb.nextSeq = earliest + 1
 	}
 }
 

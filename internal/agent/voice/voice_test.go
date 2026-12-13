@@ -1577,3 +1577,113 @@ func itoaPort(p uint16) string {
 		return string(buf[i:])
 	}()
 }
+
+func TestJitterBufferDiscontinuityResyncAndEngineHardening(t *testing.T) {
+	// 1. JitterBuffer ignores a single stray out-of-window packet, then resyncs on 2 consecutive
+	//    discontinuous packets even while old packets remain buffered.
+	jb := NewJitterBuffer()
+	t0 := time.Unix(1700000100, 0)
+	makePkt := func(seq uint16, marker int16) JitterPacket {
+		pcm := make([]int16, FrameSamples)
+		pcm[0] = marker
+		return JitterPacket{Seq: seq, Timestamp: uint32(seq) * FrameSamples, PCM: pcm, Speaking: true}
+	}
+	jb.Push(makePkt(10, 100), t0)
+	jb.Push(makePkt(11, 101), t0.Add(20*time.Millisecond))
+
+	// Single stray packet way outside window must NOT wipe buffered packets.
+	jb.Push(makePkt(5000, 5000), t0.Add(40*time.Millisecond))
+	pkt, ok, plc := jb.PopPacket()
+	if !ok || plc || pkt.PCM[0] != 100 {
+		t.Fatalf("single stray packet disrupted buffered stream: ok=%v plc=%v marker=%v", ok, plc, pkt.PCM)
+	}
+
+	// Two consecutive packets in a new window (e.g. sender restarted seq at 9000) MUST resync
+	// on the confirming second packet (9001) even though seq 11 is still buffered!
+	jb.Push(makePkt(9000, 9000), t0.Add(60*time.Millisecond))
+	jb.Push(makePkt(9001, 9001), t0.Add(80*time.Millisecond))
+	jb.Push(makePkt(9002, 9002), t0.Add(100*time.Millisecond))
+	pkt2, ok2, plc2 := jb.PopPacket()
+	if !ok2 || plc2 || pkt2.PCM[0] != 9001 {
+		t.Fatalf("expected discontinuity resync to seq 9001, got ok=%v plc=%v pcm0=%v", ok2, plc2, func() int16 {
+			if len(pkt2.PCM) > 0 {
+				return pkt2.PCM[0]
+			}
+			return -1
+		}())
+	}
+
+	// 2. VoiceEngine ignores forged VoicePong with an unmatched nonce.
+	eng, err := NewEngine(Config{
+		LocalPeerID:  10,
+		SessionToken: 12345,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	forgedPong := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+		IsPong:       true,
+		ChannelID:    77,
+		SenderPeerID: 10,
+		Nonce:        0xBAD0F00D,
+		Timestamp:    time.Now().Add(-5 * time.Millisecond).UnixNano(),
+	})
+	eng.HandleInboundUDP(protocol.PacketVoicePong, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 48100}, forgedPong)
+	if rtt := eng.RouteBadge().RTTMs; rtt != 0 {
+		t.Fatalf("forged VoicePong with unmatched nonce updated RTTMs to %v, want 0", rtt)
+	}
+
+	// 3. Coordinator retries E2EE key distribution if initial SendSignaling fails.
+	peer2KP, err := roomcrypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	var delivered atomic.Bool
+	coord, err := NewEngine(Config{
+		LocalPeerID:  1,
+		SessionToken: 555,
+		SendSignaling: func(msgType protocol.MessageType, payload any) error {
+			if msgType == protocol.MsgVoiceKeyDistribute {
+				if attempts.Add(1) == 1 {
+					return net.ErrClosed // fail first delivery attempt
+				}
+				delivered.Store(true)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coord.Close()
+
+	roster := protocol.VoiceRosterEvent{
+		ChannelID: "retry-room",
+		Members: []protocol.VoiceMember{
+			{PeerID: 1, PlayerName: "Host", VoicePubKey: coord.PublicKeyBase64(), IsHost: true},
+			{PeerID: 2, PlayerName: "Guest", VoicePubKey: peer2KP.PublicKeyBase64(), IsHost: false},
+		},
+	}
+	route := protocol.VoiceRouteUpdate{
+		ChannelID:      "retry-room",
+		ActiveHub:      protocol.VoiceHubVPS,
+		KeyCoordinator: 1,
+		VPSChannelID:   88,
+	}
+	coord.ApplyRoster(roster)
+	coord.ApplyRouteUpdate(route)
+	if attempts.Load() != 1 || delivered.Load() {
+		t.Fatalf("expected 1 failed attempt initially, got attempts=%d delivered=%v", attempts.Load(), delivered.Load())
+	}
+	// Re-invoking ensureAndCollectKeysLocked + sendKeyDistributions (as periodic loop does) must retry and succeed!
+	coord.mu.Lock()
+	retryMsgs := coord.ensureAndCollectKeysLocked()
+	coord.mu.Unlock()
+	coord.sendKeyDistributions(retryMsgs)
+	if attempts.Load() != 2 || !delivered.Load() {
+		t.Fatalf("expected failed E2EE key distribution to be retried and succeed, got attempts=%d delivered=%v", attempts.Load(), delivered.Load())
+	}
+}

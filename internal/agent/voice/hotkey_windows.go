@@ -22,12 +22,12 @@ var (
 // user32.dll GetAsyncKeyState polled every 15 ms ONLY while PTT mode is enabled.
 // Avoids WH_KEYBOARD_LL hooks to stay completely anti-cheat friendly.
 type HotkeyMonitor struct {
-	mu       sync.Mutex
+	opMu     sync.Mutex // Serializes Configure and Close end-to-end
 	onChange func(active bool)
 	enabled  bool
 	vk       uint16
 	stopCh   chan struct{}
-	wg       sync.WaitGroup
+	doneCh   chan struct{}
 	closed   bool
 
 	osPressed     atomic.Bool
@@ -47,51 +47,51 @@ func (m *HotkeyMonitor) Supported() bool {
 	return true
 }
 
+func (m *HotkeyMonitor) stopWorkerLocked() {
+	if m.stopCh != nil {
+		close(m.stopCh)
+		m.stopCh = nil
+	}
+	if m.doneCh != nil {
+		<-m.doneCh
+		m.doneCh = nil
+	}
+}
+
 // Configure enables or disables global PTT polling for keyName (e.g. "V", "Alt", "CapsLock", "F2").
 func (m *HotkeyMonitor) Configure(enabled bool, keyName string) {
-	m.mu.Lock()
+	m.opMu.Lock()
 	if m.closed {
-		m.mu.Unlock()
+		m.opMu.Unlock()
 		return
 	}
 	vk, ok := parseWindowsVK(keyName)
 	wantRun := enabled && ok
 	if m.enabled == wantRun && m.vk == vk {
-		m.mu.Unlock()
+		m.opMu.Unlock()
 		return
 	}
 
-	// Stop any existing polling goroutine first.
-	prevStop := m.stopCh
-	m.stopCh = nil
+	// Stop any existing polling goroutine cleanly before changing state or starting a new one.
+	m.stopWorkerLocked()
 	m.enabled = wantRun
 	m.vk = vk
-	m.mu.Unlock()
-
-	if prevStop != nil {
-		close(prevStop)
-		m.wg.Wait()
-	}
 
 	if !wantRun {
 		m.osPressed.Store(false)
 		m.manualPressed.Store(false)
+		m.opMu.Unlock()
 		m.notifyIfChanged()
 		return
 	}
 
-	m.mu.Lock()
-	if m.closed || !m.enabled {
-		m.mu.Unlock()
-		return
-	}
 	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 	m.stopCh = stopCh
-	pollVK := m.vk
-	m.wg.Add(1)
-	m.mu.Unlock()
+	m.doneCh = doneCh
+	m.opMu.Unlock()
 
-	go m.pollLoop(pollVK, stopCh)
+	go m.pollLoop(vk, stopCh, doneCh)
 }
 
 // IsPressed reports whether the configured PTT hotkey is currently held down.
@@ -107,27 +107,22 @@ func (m *HotkeyMonitor) SetManualPressed(active bool) {
 
 // Close stops any active polling goroutine and releases resources.
 func (m *HotkeyMonitor) Close() {
-	m.mu.Lock()
+	m.opMu.Lock()
 	if m.closed {
-		m.mu.Unlock()
+		m.opMu.Unlock()
 		return
 	}
 	m.closed = true
 	m.enabled = false
-	stopCh := m.stopCh
-	m.stopCh = nil
-	m.mu.Unlock()
+	m.stopWorkerLocked()
+	m.opMu.Unlock()
 
-	if stopCh != nil {
-		close(stopCh)
-		m.wg.Wait()
-	}
 	m.osPressed.Store(false)
 	m.manualPressed.Store(false)
 }
 
-func (m *HotkeyMonitor) pollLoop(vk uint16, stopCh chan struct{}) {
-	defer m.wg.Done()
+func (m *HotkeyMonitor) pollLoop(vk uint16, stopCh, doneCh chan struct{}) {
+	defer close(doneCh)
 	ticker := time.NewTicker(pttPollInterval)
 	defer ticker.Stop()
 

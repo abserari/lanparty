@@ -363,7 +363,11 @@ func (it *InterceptTUN) isHighPriorityPacket(pkt []byte) bool {
 	if proto == 1 { // ICMP ping diagnostics
 		return true
 	}
-	if proto == 17 && len(pkt) >= ihl+4 { // UDP
+	if proto == 17 && len(pkt) >= ihl+4 { // UDP (only inspect ports on first/unfragmented packet)
+		fragOffset := uint16(pkt[6]&0x1F)<<8 | uint16(pkt[7])
+		if fragOffset != 0 {
+			return false
+		}
 		srcPort := uint16(pkt[ihl])<<8 | uint16(pkt[ihl+1])
 		dstPort := uint16(pkt[ihl+2])<<8 | uint16(pkt[ihl+3])
 		vPort := uint16(it.voicePriorityPort.Load())
@@ -400,7 +404,8 @@ func (it *InterceptTUN) File() *os.File { return it.inner.File() }
 
 // Read delivers normal outbound OS packets, encapsulated broadcast fan-out packets,
 // and Host user-space L3 forwarded packets to wireguard-go in batches up to BatchSize().
-// High-priority voice/ICMP packets (toWGHigh) are strictly drained ahead of bulk traffic (toWG).
+// High-priority voice/ICMP packets (toWGHigh) are drained ahead of bulk traffic (toWG)
+// with a bounded per-batch quota so bulk/game flows can never be permanently starved.
 func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if len(bufs) == 0 || len(sizes) == 0 {
 		return 0, errors.New("intercept tun read buffer too small")
@@ -413,17 +418,27 @@ func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 		maxBatch = interceptBatchSize
 	}
 
-	var first tunPacket
-	// Fast non-blocking check: strictly prefer toWGHigh if already queued.
+	var (
+		first      tunPacket
+		highCount  int
+		maxHighRun = maxBatch - 1
+	)
+	if maxHighRun < 1 {
+		maxHighRun = 1
+	}
+
+	// Fast non-blocking check: prefer toWGHigh if already queued.
 	select {
 	case <-it.closed:
 		return 0, os.ErrClosed
 	case first = <-it.toWGHigh:
+		highCount = 1
 	default:
 		select {
 		case <-it.closed:
 			return 0, os.ErrClosed
 		case first = <-it.toWGHigh:
+			highCount = 1
 		case first = <-it.toWG:
 		}
 	}
@@ -436,6 +451,22 @@ func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 
 	count := 1
 	for count < maxBatch {
+		// Fairness guardrail: if high-priority traffic already filled maxHighRun slots,
+		// give toWG a chance to claim the remaining slot(s) before draining more high-priority.
+		if highCount >= maxHighRun {
+			select {
+			case pkt := <-it.toWG:
+				if len(bufs[count]) < offset+len(pkt.data) {
+					pkt.release()
+					return count, nil
+				}
+				sizes[count] = copy(bufs[count][offset:], pkt.data)
+				pkt.release()
+				count++
+				continue
+			default:
+			}
+		}
 		select {
 		case pkt := <-it.toWGHigh:
 			if len(bufs[count]) < offset+len(pkt.data) {
@@ -444,6 +475,7 @@ func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 			}
 			sizes[count] = copy(bufs[count][offset:], pkt.data)
 			pkt.release()
+			highCount++
 			count++
 		default:
 			select {
@@ -454,6 +486,7 @@ func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 				}
 				sizes[count] = copy(bufs[count][offset:], pkt.data)
 				pkt.release()
+				highCount++
 				count++
 			case pkt := <-it.toWG:
 				if len(bufs[count]) < offset+len(pkt.data) {

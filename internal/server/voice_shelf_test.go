@@ -1853,3 +1853,121 @@ func TestStatsVoiceAndShelfTelemetryAndVoiceLimitsConfig(t *testing.T) {
 		t.Fatalf("unexpected voice SFU relay stats: %+v", stats)
 	}
 }
+
+func TestRoomCodeReuseIsolatesVoiceChannelAndHostRosterSync(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.ReconnectGrace = 60 * time.Millisecond
+
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Public Room A ("reuse-room") with Host A + Guest A (in voice).
+	hostAWS := dialTestWS(t, httpAddr)
+	defer hostAWS.Close()
+	sendEnvelope(t, hostAWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "reuse-room", Role: protocol.RoleHost, PlayerName: "HostA", WGPubKey: "ha-wg",
+	})
+	_ = readUntilType(t, hostAWS, protocol.MsgRoomJoined)
+
+	guestAWS := dialTestWS(t, httpAddr)
+	defer guestAWS.Close()
+	sendEnvelope(t, guestAWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "reuse-room", Role: protocol.RoleGuest, PlayerName: "GuestA", WGPubKey: "ga-wg",
+	})
+	_ = readUntilType(t, guestAWS, protocol.MsgRoomJoined)
+
+	sendEnvelope(t, guestAWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "reuse-room", PlayerName: "GuestA", VoicePubKey: "ga-vpk",
+	})
+	guestAVoice, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, guestAWS, protocol.MsgVoiceJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guestAVoice.SurvivalToken == "" {
+		t.Fatalf("expected non-empty SurvivalToken for Room A voice member")
+	}
+	// Non-voice Host A must ALSO receive MsgVoiceRoster so HostSFU ACL stays populated.
+	hostARoster, err := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, hostAWS, protocol.MsgVoiceRoster))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hostARoster.Members) != 1 || hostARoster.Members[0].PeerID != guestAVoice.PeerID {
+		t.Fatalf("non-voice HostA did not receive GuestA voice roster: %+v", hostARoster)
+	}
+
+	// 2. Host A disconnects -> Room A closes after grace while Guest A survives in detached voice.
+	_ = hostAWS.Close()
+	leftEvt, err := protocol.UnmarshalPayload[protocol.PeerLeftEvent](readUntilType(t, guestAWS, protocol.MsgPeerLeft))
+	if err != nil || !leftEvt.RoomClosed {
+		t.Fatalf("expected RoomClosed=true for GuestA, got %+v err=%v", leftEvt, err)
+	}
+
+	// 3. Host B creates a NEW password-protected Room B reusing room code "reuse-room".
+	hostBWS := dialTestWS(t, httpAddr)
+	defer hostBWS.Close()
+	sendEnvelope(t, hostBWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "reuse-room", RoomPass: "topsecret-password", Role: protocol.RoleHost, PlayerName: "HostB", WGPubKey: "hb-wg",
+	})
+	_ = readUntilType(t, hostBWS, protocol.MsgRoomJoined)
+
+	// Guest A from Room A must be evicted from voice (receiving channel_superseded error) and MUST NOT be able
+	// to rejoin Room B's password-protected voice using Room A's SurvivalToken!
+	evictedErr, err := protocol.UnmarshalPayload[protocol.ErrorPayload](readUntilType(t, guestAWS, protocol.MsgError))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evictedErr.Code != "channel_superseded" {
+		t.Fatalf("expected GuestA to receive channel_superseded on room reuse, got %+v", evictedErr)
+	}
+
+	staleWS := dialTestWS(t, httpAddr)
+	defer staleWS.Close()
+	sendEnvelope(t, staleWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID:     "reuse-room",
+		SurvivalToken: guestAVoice.SurvivalToken,
+		PlayerName:    "AttackerFromRoomA",
+		VoicePubKey:   "atk-vpk",
+	})
+	errPayload, err := protocol.UnmarshalPayload[protocol.ErrorPayload](readUntilType(t, staleWS, protocol.MsgError))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errPayload.Code != "invalid_password" && errPayload.Code != "forbidden" {
+		t.Fatalf("expected Room A SurvivalToken to be rejected on Room B, got %+v", errPayload)
+	}
+
+	// 4. Guest B joins Room B legitimately and joins voice -> Host B (not in voice) gets Guest B's roster,
+	//    with zero members from Room A.
+	guestBWS := dialTestWS(t, httpAddr)
+	defer guestBWS.Close()
+	sendEnvelope(t, guestBWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "reuse-room", RoomPass: "topsecret-password", Role: protocol.RoleGuest, PlayerName: "GuestB", WGPubKey: "gb-wg",
+	})
+	_ = readUntilType(t, guestBWS, protocol.MsgRoomJoined)
+
+	sendEnvelope(t, guestBWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "reuse-room", PlayerName: "GuestB", VoicePubKey: "gb-vpk",
+	})
+	guestBVoice, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, guestBWS, protocol.MsgVoiceJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(guestBVoice.Members) != 1 || guestBVoice.Members[0].PlayerName != "GuestB" {
+		t.Fatalf("Room B voice contaminated with stale members: %+v", guestBVoice.Members)
+	}
+	hostBRoster, err := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, hostBWS, protocol.MsgVoiceRoster))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hostBRoster.Members) != 1 || hostBRoster.Members[0].PeerID != guestBVoice.PeerID {
+		t.Fatalf("non-voice HostB did not receive clean Room B voice roster: %+v", hostBRoster)
+	}
+}

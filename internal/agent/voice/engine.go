@@ -160,7 +160,15 @@ type peerTrack struct {
 }
 
 type keyDistMsg struct {
-	payload protocol.VoiceKeyDistribute
+	targetPeerID uint64
+	targetPubKey string
+	epoch        uint16
+	payload      protocol.VoiceKeyDistribute
+}
+
+type distributedKeyRecord struct {
+	epoch  uint16
+	pubKey string
 }
 
 // VoiceEngine implements LANParty's KOOK-grade client voice engine supporting:
@@ -225,8 +233,8 @@ type VoiceEngine struct {
 	pendingPings      map[uint64]pendingPing
 	lastBadge         RouteBadge
 
-	// E2EE key distribution tracking: peerID -> last epoch sent.
-	distributedKeys map[uint64]uint16
+	// E2EE key distribution tracking: peerID -> last successfully sent (epoch, pubKey).
+	distributedKeys map[uint64]distributedKeyRecord
 
 	// Transmit sequence/timestamp state (randomized per session to prevent nonce reuse).
 	txSeq         uint16
@@ -298,7 +306,7 @@ func NewEngine(cfg Config) (*VoiceEngine, error) {
 		sessionToken:    cfg.SessionToken,
 		settings:        settings,
 		pendingPings:    make(map[uint64]pendingPing),
-		distributedKeys: make(map[uint64]uint16),
+		distributedKeys: make(map[uint64]distributedKeyRecord),
 		txSeq:           initSeq,
 		txTimestamp:     initTS,
 		roster:          make(map[uint64]protocol.VoiceMember),
@@ -307,8 +315,8 @@ func NewEngine(cfg Config) (*VoiceEngine, error) {
 		lastBadge:       BuildRouteBadge(false, "", netstack.PathUnknown, "", 0, 0, ""),
 	}
 
+	// Defer starting OS global hotkey polling until Start() so unstarted engines leak zero goroutines.
 	e.hotkey = NewHotkeyMonitor(nil)
-	e.hotkey.Configure(settings.InputMode == "ptt", settings.PTTHotkey)
 
 	return e, nil
 }
@@ -366,10 +374,15 @@ func (e *VoiceEngine) SetChannelInfo(channelID, title string) {
 func (e *VoiceEngine) ApplyJoined(resp protocol.VoiceJoinedResponse) {
 	initSeq, initTS := randomTxState()
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
 	e.txSeq = initSeq
 	e.txTimestamp = initTS
 	e.txEpochFrames = 0
 	e.survivalToken = resp.SurvivalToken
+	clear(e.distributedKeys)
 	e.mu.Unlock()
 
 	e.SetSessionCredentials(resp.PeerID, resp.RelayToken)
@@ -408,12 +421,19 @@ func (e *VoiceEngine) Start(ctx context.Context) error {
 		return err
 	}
 	if err := e.ensureStandaloneMuxLocked(); err != nil {
+		hostConn := e.hostConn
+		e.hostConn = nil
 		cancel()
 		e.running = false
 		e.mu.Unlock()
+		if hostConn != nil {
+			_ = hostConn.Close()
+		}
+		e.wg.Wait()
 		return err
 	}
 
+	settings := e.settings
 	e.wg.Add(1)
 	go e.monitorLoop(runCtx)
 
@@ -426,6 +446,10 @@ func (e *VoiceEngine) Start(ctx context.Context) error {
 		go e.levelsLoop(runCtx)
 	}
 	e.mu.Unlock()
+
+	if e.hotkey != nil {
+		e.hotkey.Configure(settings.InputMode == "ptt", settings.PTTHotkey)
+	}
 	return nil
 }
 
@@ -469,10 +493,36 @@ func (e *VoiceEngine) Close() error {
 	return firstErr
 }
 
+func (e *VoiceEngine) resolveTunnelPath() netstack.PathKind {
+	if e.cfg.TunnelPath != nil {
+		return e.cfg.TunnelPath()
+	}
+	return netstack.PathUnknown
+}
+
 // ApplyRouteUpdate updates active SFU routing, resolves endpoints, triggers key coordination
 // if this peer is KeyCoordinator, and notifies OnRouteChange on state transitions.
 func (e *VoiceEngine) ApplyRouteUpdate(route protocol.VoiceRouteUpdate) {
 	now := time.Now()
+
+	// Resolve UDP addresses and query external TunnelPath outside e.mu to avoid lock stalls/inversions.
+	var nextHostAddr *net.UDPAddr
+	if route.HostVoiceIP != "" {
+		port := route.HostVoicePort
+		if port == 0 {
+			port = DefaultHostVoicePort
+		}
+		if ua, err := net.ResolveUDPAddr("udp", net.JoinHostPort(route.HostVoiceIP, strconv.Itoa(int(port)))); err == nil {
+			nextHostAddr = ua
+		}
+	}
+	var nextVPSAddr *net.UDPAddr
+	if route.VPSRelayAddr != "" {
+		if ua, err := net.ResolveUDPAddr("udp", route.VPSRelayAddr); err == nil {
+			nextVPSAddr = ua
+		}
+	}
+	tunnelPath := e.resolveTunnelPath()
 
 	var (
 		badgeToEmit *RouteBadge
@@ -482,6 +532,10 @@ func (e *VoiceEngine) ApplyRouteUpdate(route protocol.VoiceRouteUpdate) {
 	)
 
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
 	prevHub := e.effectiveHub
 	prevBadge := e.lastBadge
 
@@ -493,17 +547,6 @@ func (e *VoiceEngine) ApplyRouteUpdate(route protocol.VoiceRouteUpdate) {
 		e.vpsChannelID = route.VPSChannelID
 	}
 
-	// Resolve Host SFU endpoint if provided.
-	var nextHostAddr *net.UDPAddr
-	if route.HostVoiceIP != "" {
-		port := route.HostVoicePort
-		if port == 0 {
-			port = DefaultHostVoicePort
-		}
-		if ua, err := net.ResolveUDPAddr("udp", net.JoinHostPort(route.HostVoiceIP, strconv.Itoa(int(port)))); err == nil {
-			nextHostAddr = ua
-		}
-	}
 	hostAddrChanged := !udpAddrEqual(e.hostUDPAddr, nextHostAddr)
 	e.hostUDPAddr = nextHostAddr
 	if hostAddrChanged {
@@ -515,12 +558,9 @@ func (e *VoiceEngine) ApplyRouteUpdate(route protocol.VoiceRouteUpdate) {
 		}
 	}
 
-	// Resolve VPS SFU endpoint if provided.
-	if route.VPSRelayAddr != "" && route.VPSRelayAddr != e.vpsAddrStr {
-		if ua, err := net.ResolveUDPAddr("udp", route.VPSRelayAddr); err == nil {
-			e.vpsUDPAddr = ua
-			e.vpsAddrStr = route.VPSRelayAddr
-		}
+	if route.VPSRelayAddr != "" && route.VPSRelayAddr != e.vpsAddrStr && nextVPSAddr != nil {
+		e.vpsUDPAddr = nextVPSAddr
+		e.vpsAddrStr = route.VPSRelayAddr
 	}
 
 	e.serverRoute = route
@@ -573,7 +613,7 @@ func (e *VoiceEngine) ApplyRouteUpdate(route protocol.VoiceRouteUpdate) {
 
 	// Emit route badge update if mode/hub/reason changed.
 	toast := TransitionToast(prevHub, e.effectiveHub, e.effectiveReason)
-	nextBadge := e.computeBadgeLocked(toast)
+	nextBadge := e.computeBadgeLocked(tunnelPath, toast)
 	if nextBadge.Mode != prevBadge.Mode || nextBadge.ActiveHub != prevBadge.ActiveHub ||
 		nextBadge.Reason != prevBadge.Reason || toast != "" {
 		e.lastBadge = nextBadge
@@ -618,6 +658,10 @@ func (e *VoiceEngine) ApplyRoster(evt protocol.VoiceRosterEvent) {
 	var keyMsgs []keyDistMsg
 
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
 	if evt.ChannelID != "" && e.channelID == "" {
 		e.channelID = evt.ChannelID
 	}
@@ -684,6 +728,10 @@ func (e *VoiceEngine) ApplyRoster(evt protocol.VoiceRosterEvent) {
 // sender's public key against the channel roster before installing the E2EE voice key epoch.
 func (e *VoiceEngine) HandleKeyDistribute(evt protocol.VoiceKeyDistribute) error {
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil
+	}
 	localID := e.localPeerID
 	channelID := e.channelID
 	if evt.TargetPeerID != 0 && localID != 0 && evt.TargetPeerID != localID {
@@ -694,7 +742,7 @@ func (e *VoiceEngine) HandleKeyDistribute(evt protocol.VoiceKeyDistribute) error
 		e.mu.Unlock()
 		return nil
 	}
-	if e.serverRoute.KeyCoordinator != 0 && evt.FromPeerID != 0 && evt.FromPeerID != e.serverRoute.KeyCoordinator {
+	if e.serverRoute.KeyCoordinator != 0 && evt.FromPeerID != e.serverRoute.KeyCoordinator {
 		coordID := e.serverRoute.KeyCoordinator
 		e.mu.Unlock()
 		return fmt.Errorf("rejecting voice key epoch %d from non-coordinator peer %d (expected %d)", evt.Epoch, evt.FromPeerID, coordID)
@@ -740,6 +788,10 @@ func (e *VoiceEngine) HandleKeyDistribute(evt protocol.VoiceKeyDistribute) error
 // it to all other members currently in the voice roster.
 func (e *VoiceEngine) RotateKey() error {
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil
+	}
 	msgs, err := e.rotateKeyLocked()
 	e.mu.Unlock()
 	if err != nil {
@@ -776,12 +828,13 @@ func (e *VoiceEngine) handleInbound(kind protocol.PacketKind, _ *net.UDPAddr, pa
 	}
 }
 
-func (e *VoiceEngine) handleVoicePong(payload []byte, fromHost bool) {
+func (e *VoiceEngine) handleVoicePong(payload []byte, _ bool) {
 	f, err := protocol.DecodeVoicePingFrame(payload)
 	if err != nil || !f.IsPong {
 		return
 	}
 	now := time.Now()
+	tunnelPath := e.resolveTunnelPath()
 
 	var (
 		badgeToEmit *RouteBadge
@@ -789,27 +842,17 @@ func (e *VoiceEngine) handleVoicePong(payload []byte, fromHost bool) {
 	)
 
 	e.mu.Lock()
+	// Ignore unmatched or replayed pongs so spoofed UDP packets cannot poison hub health/RTT.
 	rec, ok := e.pendingPings[f.Nonce]
-	if ok {
-		delete(e.pendingPings, f.Nonce)
-	}
-	hub := rec.hub
 	if !ok {
-		if fromHost {
-			hub = protocol.VoiceHubHost
-		} else {
-			hub = protocol.VoiceHubVPS
-		}
+		e.mu.Unlock()
+		return
 	}
-
-	var rttMs float64 = -1
-	if ok {
-		rttMs = float64(now.Sub(rec.sentAt).Microseconds()) / 1000.0
-	} else if f.Timestamp > 0 {
-		rttMs = float64(now.UnixNano()-f.Timestamp) / 1e6
-		if rttMs < 0 {
-			rttMs = 0
-		}
+	delete(e.pendingPings, f.Nonce)
+	hub := rec.hub
+	rttMs := float64(now.Sub(rec.sentAt).Microseconds()) / 1000.0
+	if rttMs < 0 {
+		rttMs = 0
 	}
 
 	if hub == protocol.VoiceHubHost {
@@ -818,7 +861,7 @@ func (e *VoiceEngine) handleVoicePong(payload []byte, fromHost bool) {
 			// without letting pings sent during the outage poison the new recovery window.
 			e.hostHealth.resetLossWindow()
 			for n, pending := range e.pendingPings {
-				if pending.hub == protocol.VoiceHubHost && (!ok || pending.sentAt.Before(rec.sentAt)) {
+				if pending.hub == protocol.VoiceHubHost && pending.sentAt.Before(rec.sentAt) {
 					delete(e.pendingPings, n)
 				}
 			}
@@ -828,7 +871,7 @@ func (e *VoiceEngine) handleVoicePong(payload []byte, fromHost bool) {
 		e.vpsHealth.recordPong(rttMs, now)
 	}
 
-	badgeToEmit, statusToSig = e.evaluateStateLocked(now)
+	badgeToEmit, statusToSig = e.evaluateStateLocked(now, tunnelPath)
 	e.mu.Unlock()
 
 	if badgeToEmit != nil && e.cfg.OnRouteChange != nil {
@@ -851,7 +894,7 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 		e.mu.Unlock()
 		return
 	}
-	if e.vpsChannelID != 0 && f.ChannelID != 0 && f.ChannelID != e.vpsChannelID {
+	if e.vpsChannelID != 0 && f.ChannelID != e.vpsChannelID {
 		e.mu.Unlock()
 		return
 	}
@@ -1123,13 +1166,15 @@ func (e *VoiceEngine) SetPTTPressed(active bool) {
 func (e *VoiceEngine) SetSettings(settings Settings) {
 	norm := settings.Normalized()
 	e.dsp.Configure(norm)
-	if e.hotkey != nil {
-		e.hotkey.Configure(norm.InputMode == "ptt", norm.PTTHotkey)
-	}
+	tunnelPath := e.resolveTunnelPath()
 
-	var badgeToEmit *RouteBadge
+	var (
+		badgeToEmit *RouteBadge
+		shouldPoll  bool
+	)
 
 	e.mu.Lock()
+	shouldPoll = e.running && !e.closed
 	prevPref := e.settings.RoutePreference
 	prevHub := e.effectiveHub
 	e.settings = norm
@@ -1150,13 +1195,16 @@ func (e *VoiceEngine) SetSettings(settings Settings) {
 			e.hostProbeStarted = time.Now()
 		}
 		toast := TransitionToast(prevHub, e.effectiveHub, e.effectiveReason)
-		nextBadge := e.computeBadgeLocked(toast)
+		nextBadge := e.computeBadgeLocked(tunnelPath, toast)
 		e.lastBadge = nextBadge
 		cp := nextBadge
 		badgeToEmit = &cp
 	}
 	e.mu.Unlock()
 
+	if shouldPoll && e.hotkey != nil {
+		e.hotkey.Configure(norm.InputMode == "ptt", norm.PTTHotkey)
+	}
 	if badgeToEmit != nil && e.cfg.OnRouteChange != nil {
 		e.cfg.OnRouteChange(*badgeToEmit)
 	}
@@ -1181,18 +1229,20 @@ func (e *VoiceEngine) SetPeerVolume(peerID uint64, gain float32, localMute bool)
 
 // RouteBadge returns the current explicit RouteBadge without an ephemeral toast.
 func (e *VoiceEngine) RouteBadge() RouteBadge {
+	tunnelPath := e.resolveTunnelPath()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.computeBadgeLocked("")
+	return e.computeBadgeLocked(tunnelPath, "")
 }
 
 // Snapshot returns a full TelemetrySnapshot for GUI/bridge status rendering.
 func (e *VoiceEngine) Snapshot() TelemetrySnapshot {
 	now := time.Now()
+	tunnelPath := e.resolveTunnelPath()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	badge := e.computeBadgeLocked("")
+	badge := e.computeBadgeLocked(tunnelPath, "")
 	localSpeaking := e.localSpeaking && (!e.muted || e.settings.LoopbackTest) && now.Sub(e.localVoiceAt) < speakingHoldDuration
 	pttActive := e.hotkey != nil && e.hotkey.IsPressed()
 	pttSupported := e.hotkey != nil && e.hotkey.Supported()
@@ -1398,6 +1448,7 @@ func (e *VoiceEngine) canRecoverToHostLocked() bool {
 }
 
 func (e *VoiceEngine) sendPeriodicPings() {
+	var keyMsgs []keyDistMsg
 	e.mu.Lock()
 	if !e.connected {
 		e.mu.Unlock()
@@ -1405,8 +1456,15 @@ func (e *VoiceEngine) sendPeriodicPings() {
 	}
 	hub := e.effectiveHub
 	probeHost := e.canRecoverToHostLocked()
+	// Retry any previously failed E2EE key distributions on the periodic tick.
+	if e.localPeerID != 0 && e.serverRoute.KeyCoordinator == e.localPeerID {
+		keyMsgs = e.ensureAndCollectKeysLocked()
+	}
 	e.mu.Unlock()
 
+	if len(keyMsgs) > 0 {
+		e.sendKeyDistributions(keyMsgs)
+	}
 	if hub == protocol.VoiceHubHost {
 		e.sendPing(protocol.VoiceHubHost)
 	} else {
@@ -1475,6 +1533,7 @@ func (e *VoiceEngine) runHealthCheck() {
 	if expireAfter < 500*time.Millisecond {
 		expireAfter = 500 * time.Millisecond
 	}
+	tunnelPath := e.resolveTunnelPath()
 
 	var (
 		badgeToEmit *RouteBadge
@@ -1494,7 +1553,7 @@ func (e *VoiceEngine) runHealthCheck() {
 		}
 	}
 
-	badgeToEmit, statusToSig = e.evaluateStateLocked(now)
+	badgeToEmit, statusToSig = e.evaluateStateLocked(now, tunnelPath)
 	e.mu.Unlock()
 
 	if badgeToEmit != nil && e.cfg.OnRouteChange != nil {
@@ -1507,7 +1566,7 @@ func (e *VoiceEngine) runHealthCheck() {
 
 // evaluateStateLocked drives the Dual-Mode SFU failover & hysteresis recovery state machine.
 // Caller must hold e.mu.
-func (e *VoiceEngine) evaluateStateLocked(now time.Time) (*RouteBadge, *protocol.VoiceHostStatusReport) {
+func (e *VoiceEngine) evaluateStateLocked(now time.Time, tunnelPath netstack.PathKind) (*RouteBadge, *protocol.VoiceHostStatusReport) {
 	if !e.connected {
 		return nil, nil
 	}
@@ -1608,7 +1667,7 @@ func (e *VoiceEngine) evaluateStateLocked(now time.Time) (*RouteBadge, *protocol
 	}
 
 	toast := TransitionToast(prevHub, e.effectiveHub, e.effectiveReason)
-	nextBadge := e.computeBadgeLocked(toast)
+	nextBadge := e.computeBadgeLocked(tunnelPath, toast)
 	if nextBadge.Mode != prevBadge.Mode || nextBadge.ActiveHub != prevBadge.ActiveHub ||
 		nextBadge.Reason != prevBadge.Reason || toast != "" {
 		e.lastBadge = nextBadge
@@ -1619,7 +1678,7 @@ func (e *VoiceEngine) evaluateStateLocked(now time.Time) (*RouteBadge, *protocol
 	return nil, statusReport
 }
 
-func (e *VoiceEngine) computeBadgeLocked(toast string) RouteBadge {
+func (e *VoiceEngine) computeBadgeLocked(tunnelPath netstack.PathKind, toast string) RouteBadge {
 	if !e.connected {
 		return BuildRouteBadge(false, "", netstack.PathUnknown, "", 0, 0, "")
 	}
@@ -1652,10 +1711,7 @@ func (e *VoiceEngine) computeBadgeLocked(toast string) RouteBadge {
 		}
 	}
 
-	var tunnelPath netstack.PathKind
-	if e.cfg.TunnelPath != nil {
-		tunnelPath = e.cfg.TunnelPath()
-	} else if e.hostUDPAddr != nil && e.hostUDPAddr.IP.IsLoopback() {
+	if tunnelPath == netstack.PathUnknown && e.cfg.TunnelPath == nil && e.hostUDPAddr != nil && e.hostUDPAddr.IP.IsLoopback() {
 		tunnelPath = netstack.PathLAN
 	}
 
@@ -1761,7 +1817,7 @@ func (e *VoiceEngine) rotateKeyLocked() ([]keyDistMsg, error) {
 		return nil, err
 	}
 	e.txEpochFrames = 0
-	e.distributedKeys = make(map[uint64]uint16)
+	e.distributedKeys = make(map[uint64]distributedKeyRecord)
 	return e.sealKeysForPeersLocked(nextEp, newKey), nil
 }
 
@@ -1777,7 +1833,7 @@ func (e *VoiceEngine) sealKeysForPeersLocked(epoch uint16, roomKey [roomcrypto.K
 		if id == e.localPeerID || member.VoicePubKey == "" {
 			continue
 		}
-		if e.distributedKeys[id] == epoch {
+		if rec, ok := e.distributedKeys[id]; ok && rec.epoch == epoch && rec.pubKey == member.VoicePubKey {
 			continue
 		}
 		peerPub, err := roomcrypto.ParseKeyBase64(member.VoicePubKey)
@@ -1788,8 +1844,10 @@ func (e *VoiceEngine) sealKeysForPeersLocked(epoch uint16, roomKey [roomcrypto.K
 		if err != nil {
 			continue
 		}
-		e.distributedKeys[id] = epoch
 		msgs = append(msgs, keyDistMsg{
+			targetPeerID: id,
+			targetPubKey: member.VoicePubKey,
+			epoch:        epoch,
 			payload: protocol.VoiceKeyDistribute{
 				ChannelID:    e.channelID,
 				TargetPeerID: id,
@@ -1809,7 +1867,16 @@ func (e *VoiceEngine) sendKeyDistributions(msgs []keyDistMsg) {
 		return
 	}
 	for _, m := range msgs {
-		_ = e.cfg.SendSignaling(protocol.MsgVoiceKeyDistribute, m.payload)
+		if err := e.cfg.SendSignaling(protocol.MsgVoiceKeyDistribute, m.payload); err == nil {
+			e.mu.Lock()
+			if curEp, _, ok := e.cipher.CurrentEpoch(); ok && curEp == m.epoch {
+				e.distributedKeys[m.targetPeerID] = distributedKeyRecord{
+					epoch:  m.epoch,
+					pubKey: m.targetPubKey,
+				}
+			}
+			e.mu.Unlock()
+		}
 	}
 }
 

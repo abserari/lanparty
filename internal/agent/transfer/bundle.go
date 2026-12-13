@@ -93,7 +93,7 @@ func ReadBundleEntry(r io.Reader) (uint32, []byte, error) {
 	flags := hdr[8]
 	payloadLen := binary.BigEndian.Uint32(hdr[9:13])
 
-	if int(payloadLen) > MaxBundlePayloadLen {
+	if uint64(payloadLen) > uint64(MaxBundlePayloadLen) {
 		return 0, nil, fmt.Errorf("%w: payload length %d exceeds limit", ErrInvalidBundle, payloadLen)
 	}
 

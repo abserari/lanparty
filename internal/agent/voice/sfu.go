@@ -280,7 +280,7 @@ func (s *HostSFU) learnPeerAddr(channelID, peerID uint64, src *net.UDPAddr) bool
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.channelID != 0 && channelID != 0 && channelID != s.channelID {
+	if s.channelID != 0 && channelID != s.channelID {
 		return false
 	}
 	if s.strictMembers {

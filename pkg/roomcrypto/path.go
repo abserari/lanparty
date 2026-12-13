@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -13,16 +14,33 @@ var (
 )
 
 var windowsReservedNames = map[string]struct{}{
-	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
+	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {}, "CONIN$": {}, "CONOUT$": {},
 	"COM1": {}, "COM2": {}, "COM3": {}, "COM4": {}, "COM5": {}, "COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
 	"LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {}, "LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
 }
 
+func isUnsafePathRune(r rune) bool {
+	if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return true
+	}
+	switch r {
+	case '<', '>', '"', '|', '?', '*':
+		return true
+	case 0x061c, 0x200e, 0x200f: // Arabic Letter Mark, LRM, RLM
+		return true
+	}
+	// Unicode BiDi overrides and isolates (Trojan Source / filename spoofing).
+	if (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+		return true
+	}
+	return false
+}
+
 // ValidateRelativePath normalizes and validates a transfer manifest relative path.
-// It rejects empty paths, absolute paths, drive letters, ".." traversal segments,
-// control characters, and Windows reserved device names.
+// It rejects empty paths, invalid UTF-8, absolute paths, drive letters, ".." traversal segments,
+// control/BiDi-override characters, and Windows reserved device names.
 func ValidateRelativePath(raw string) (string, error) {
-	if raw == "" || strings.ContainsRune(raw, 0) {
+	if raw == "" || !utf8.ValidString(raw) || strings.ContainsRune(raw, 0) {
 		return "", ErrUnsafePath
 	}
 	// Reject Windows drive letters or colon-containing ADS paths.
@@ -42,7 +60,7 @@ func ValidateRelativePath(raw string) (string, error) {
 			return "", ErrUnsafePath
 		}
 		for _, r := range seg {
-			if r < 0x20 || r == 0x7f || r == '<' || r == '>' || r == '"' || r == '|' || r == '?' || r == '*' {
+			if isUnsafePathRune(r) {
 				return "", ErrUnsafePath
 			}
 		}
@@ -50,6 +68,7 @@ func ValidateRelativePath(raw string) (string, error) {
 		if dot := strings.IndexByte(base, '.'); dot >= 0 {
 			base = base[:dot]
 		}
+		base = strings.TrimRight(base, " .")
 		if _, reserved := windowsReservedNames[strings.ToUpper(base)]; reserved {
 			return "", ErrUnsafePath
 		}
@@ -99,7 +118,7 @@ func SafeJoinPath(baseDir, relPath string) (string, error) {
 				return "", ErrUnsafePath
 			}
 			relEval, eerr := filepath.Rel(evalBase, resolved)
-			if eerr != nil || relEval == ".." || strings.HasPrefix(relEval, ".."+string(filepath.Separator)) {
+			if eerr != nil || relEval == "." || relEval == ".." || strings.HasPrefix(relEval, ".."+string(filepath.Separator)) {
 				return "", ErrUnsafePath
 			}
 			break

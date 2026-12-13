@@ -544,6 +544,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		return fmt.Errorf("join room %q: %w", a.cfg.RoomCode, err)
 	}
 
+	sigMu.Lock()
+	activeSig = sigClient
+	sigMu.Unlock()
+
 	resumeToken := joined.ResumeToken
 	bind.SetLocalPeerID(joined.PeerID)
 
@@ -649,8 +653,8 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		peersMu.Unlock()
 		for _, s := range stale {
-			bind.RemovePeer(s.peerID)
 			_ = engine.RemovePeer(s.pubKey)
+			bind.RemovePeer(s.peerID)
 		}
 	}
 
@@ -733,6 +737,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		PeerLookup: func(peerID uint64) (protocol.Role, netstack.PathKind, bool) {
 			rosterMu.RLock()
 			m, ok := rosterMap[peerID]
+			var hostPeerID uint64
+			for pid, rm := range rosterMap {
+				if rm.Role == protocol.RoleHost {
+					hostPeerID = pid
+					break
+				}
+			}
 			rosterMu.RUnlock()
 			if !ok {
 				return "", netstack.PathUnknown, false
@@ -740,6 +751,12 @@ func (a *Agent) Run(ctx context.Context) error {
 			var kind netstack.PathKind
 			if cand := bind.PeerPath(peerID); cand != nil {
 				kind = cand.Kind
+			} else if joined.Role == protocol.RoleGuest && m.Role == protocol.RoleGuest && hostPeerID != 0 {
+				// For Guest<->Guest fallback through Host, surface Host's path kind if Host is relayed
+				// so transfer.Manager enforces VPS Relay throttling (1 MB/s) instead of 4 MB/s HostForward.
+				if hCand := bind.PeerPath(hostPeerID); hCand != nil && hCand.Kind == netstack.PathRelay {
+					kind = netstack.PathRelay
+				}
 			}
 			return m.Role, kind, true
 		},
@@ -762,6 +779,8 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		if sfuErr == nil {
 			hostSFU = sfu
+			// Enforce strict member ACL immediately from startup before any voice roster arrives.
+			hostSFU.SetMemberIPs(map[uint64]net.IP{})
 			engine.SetVoicePriorityPort(hostSFU.Port())
 			defer hostSFU.Close()
 			log.Printf("[voice] host SFU listening on %s", hostSFU.Addr())
@@ -870,14 +889,13 @@ func (a *Agent) Run(ctx context.Context) error {
 				return
 			}
 			sm.Teardown(evt.PeerID)
-			bind.RemovePeer(evt.PeerID)
 			peersMu.Lock()
 			delete(activePeers, evt.PeerID)
 			peersMu.Unlock()
 			if err := engine.RemovePeer(evt.WGPubKey); err != nil {
 				log.Printf("[agent] failed to remove peer %d: %v", evt.PeerID, err)
-				return
 			}
+			bind.RemovePeer(evt.PeerID)
 			log.Printf("[agent] peer left peer_id=%d ip=%s", evt.PeerID, evt.VirtualIP)
 		},
 		OnShortcutSync: func(evt protocol.ShortcutSyncEvent) {

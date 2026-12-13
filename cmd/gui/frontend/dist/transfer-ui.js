@@ -495,6 +495,7 @@
   }
 
   async function renderOfferModal(offer) {
+    const expectedKey = 'offer:' + offer.transfer_id;
     if ($('transferOfferTitle')) $('transferOfferTitle').textContent = '收到点对点文件发送';
     if ($('transferOfferDesc')) {
       $('transferOfferDesc').textContent = (offer.from_name || ('Peer ' + offer.from_peer_id)) +
@@ -504,9 +505,14 @@
     if ($('transferSaveDirWrap')) $('transferSaveDirWrap').hidden = false;
     if ($('transferSaveDirInput') && !$('transferSaveDirInput').value && backend() && typeof backend().DefaultDownloadDir === 'function') {
       try {
-        $('transferSaveDirInput').value = await backend().DefaultDownloadDir();
+        const defaultDir = await backend().DefaultDownloadDir();
+        if (!activeModalPayload || activeModalPayload.key !== expectedKey) return;
+        if ($('transferSaveDirInput') && !$('transferSaveDirInput').value) {
+          $('transferSaveDirInput').value = defaultDir;
+        }
       } catch (_) {}
     }
+    if (!activeModalPayload || activeModalPayload.key !== expectedKey) return;
     const incWrap = $('transferOfferIncrementalWrap');
     const incCheck = $('transferOfferIncrementalCheck');
     if (incWrap && incCheck) {

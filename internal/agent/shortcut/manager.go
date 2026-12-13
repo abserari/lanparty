@@ -117,6 +117,7 @@ type Manager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	opMu    sync.Mutex
 	mu      sync.Mutex
 	send    SignalingSender
 	entries map[uint64]*shortcutEntry
@@ -245,7 +246,7 @@ func (m *Manager) EnsureDirect(ctx context.Context, targetPeerID uint64, reason 
 			TargetPeerID: targetPeerID,
 			Reason:       reason,
 		}); err != nil {
-			m.abortProbeIfUnmounted(targetPeerID, gen)
+			m.abortProbeIfUnmounted(targetPeerID, gen, true)
 			return false, netstack.PathUnknown
 		}
 	}
@@ -263,14 +264,14 @@ func (m *Manager) EnsureDirect(ctx context.Context, targetPeerID uint64, reason 
 
 		select {
 		case <-m.ctx.Done():
-			m.abortProbeIfUnmounted(targetPeerID, gen)
+			m.abortProbeIfUnmounted(targetPeerID, gen, true)
 			return false, netstack.PathUnknown
 		case <-probeCtx.Done():
 			// One final check in case the direct path arrived concurrently with timer firing.
 			if ok, kind, done := m.tryCompleteProbe(targetPeerID, gen); done && ok {
 				return true, kind
 			}
-			m.abortProbeIfUnmounted(targetPeerID, gen)
+			m.abortProbeIfUnmounted(targetPeerID, gen, true)
 			return false, netstack.PathUnknown
 		case <-probeCh:
 		case <-ticker.C:
@@ -355,10 +356,17 @@ func (m *Manager) HandleShortcutSync(evt protocol.ShortcutSyncEvent) {
 	probeCh = entry.probeCh
 	m.mu.Unlock()
 
-	// Strict No-Relay Guardrail: register in MagicBind and immediately disable VPS Relay.
+	// Strict No-Relay Guardrail: atomically register in MagicBind with noRelay=true so
+	// the peer is never visible with VPS Relay enabled.
 	// Do NOT call Engine.AddOrUpdatePeer here; wait for direct path confirmation.
-	m.bind.RegisterPeer(p.PeerID, p.WGPubKey, p.Candidates)
-	m.bind.SetPeerNoRelay(p.PeerID, true)
+	if ab, ok := m.bind.(interface {
+		RegisterPeerWithNoRelay(peerID uint64, wgPubKey string, candidates []string, noRelay bool)
+	}); ok {
+		ab.RegisterPeerWithNoRelay(p.PeerID, p.WGPubKey, p.Candidates, true)
+	} else {
+		m.bind.RegisterPeer(p.PeerID, p.WGPubKey, p.Candidates)
+		m.bind.SetPeerNoRelay(p.PeerID, true)
+	}
 
 	signalProbe(probeCh)
 
@@ -384,7 +392,7 @@ func (m *Manager) HandlePunchStart(evt protocol.PunchStartEvent) bool {
 	m.mu.Unlock()
 
 	// Re-enforce no-relay before and after initiating punch since StartPunchWithPlan may
-	// re-register candidates inside MagicBind.
+	// update candidates inside MagicBind; NoRelay=true prevents recreating deleted peers.
 	m.bind.SetPeerNoRelay(evt.TargetID, true)
 	m.bind.StartPunchWithPlan(m.ctx, netstack.PunchPlan{
 		PeerID:         evt.TargetID,
@@ -394,6 +402,7 @@ func (m *Manager) HandlePunchStart(evt protocol.PunchStartEvent) bool {
 		PeerNATType:    evt.PeerNATType,
 		PeerPortStride: evt.PeerPortStride,
 		LocalStride:    evt.LocalStride,
+		NoRelay:        true,
 	})
 	m.bind.SetPeerNoRelay(evt.TargetID, true)
 
@@ -633,7 +642,7 @@ func (m *Manager) watchResponderProbe(ctx context.Context, peerID, gen uint64, p
 			if ok, _, done := m.tryCompleteProbe(peerID, gen); done && ok {
 				return
 			}
-			m.abortProbeIfUnmounted(peerID, gen)
+			m.abortProbeIfUnmounted(peerID, gen, false)
 			return
 		case <-probeCh:
 		case <-ticker.C:
@@ -668,6 +677,10 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 	if cand == nil || !cand.Kind.IsDirect() {
 		return false, netstack.PathUnknown, false
 	}
+
+	// Serialize WireGuard/Bind mount & unmount operations across generations.
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 
 	// Re-acquire lock to claim exclusive mounting responsibility.
 	m.mu.Lock()
@@ -706,6 +719,7 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 		Endpoint:            netstack.FormatPeerEndpoint(peer.PeerID),
 		AllowedIPs:          []string{peer.VirtualIP + "/32"},
 		PersistentKeepalive: 0,
+		SkipBroadcastFanout: true,
 	})
 
 	var (
@@ -727,16 +741,22 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 			delete(m.entries, peerID)
 			signalProbe(cur.probeCh)
 		}
+		newerExists := stillExists && cur.gen != gen
 		m.mu.Unlock()
-		m.bind.RemovePeer(peerID)
+		if !newerExists {
+			m.bind.RemovePeer(peerID)
+		}
 		return false, netstack.PathUnknown, true
 	}
 
 	if !sameEntry || cur.tornDown || m.closed {
+		newerExists := stillExists && cur.gen != gen
 		m.mu.Unlock()
-		// Entry was torn down concurrently while mounting; immediately roll back WG peer.
-		_ = m.engine.RemovePeer(peer.WGPubKey)
-		m.bind.RemovePeer(peerID)
+		// Entry was torn down concurrently while mounting; roll back only if no newer generation replaced it.
+		if !newerExists {
+			_ = m.engine.RemovePeer(peer.WGPubKey)
+			m.bind.RemovePeer(peerID)
+		}
 		return false, netstack.PathUnknown, true
 	}
 
@@ -770,15 +790,18 @@ func (m *Manager) releaseWaiter(peerID, gen uint64) {
 }
 
 // abortProbeIfUnmounted cleans up a failed probe in MagicBind without ever touching WireGuard Engine.
-func (m *Manager) abortProbeIfUnmounted(peerID, gen uint64) {
+func (m *Manager) abortProbeIfUnmounted(peerID, gen uint64, fromWaiter bool) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
 	entry, ok := m.entries[peerID]
 	if !ok || entry.gen != gen || entry.tornDown || entry.mounted || entry.state == StateDirectActive {
 		m.mu.Unlock()
 		return
 	}
-	// If other EnsureDirect waiters are still actively probing this entry, let them continue.
-	if entry.waiters > 1 {
+	// If active EnsureDirect waiters remain, do not abort the probe.
+	if (fromWaiter && entry.waiters > 1) || (!fromWaiter && entry.waiters > 0) {
 		m.mu.Unlock()
 		return
 	}
@@ -798,10 +821,12 @@ func (m *Manager) abortProbeIfUnmounted(peerID, gen uint64) {
 }
 
 func (m *Manager) unmountEntry(peerID, gen uint64, notifyPeer bool) {
+	m.opMu.Lock()
 	m.mu.Lock()
 	entry, ok := m.entries[peerID]
 	if !ok || entry.gen != gen || entry.tornDown {
 		m.mu.Unlock()
+		m.opMu.Unlock()
 		return
 	}
 	entry.tornDown = true
@@ -825,6 +850,8 @@ func (m *Manager) unmountEntry(peerID, gen uint64, notifyPeer bool) {
 	if m.bind != nil {
 		m.bind.RemovePeer(peerID)
 	}
+	m.opMu.Unlock()
+
 	if notifyPeer && sendFn != nil {
 		_ = sendFn(protocol.MsgShortcutTeardown, protocol.ShortcutTeardown{
 			TargetPeerID: peerID,

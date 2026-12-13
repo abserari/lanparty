@@ -86,18 +86,23 @@ type Progress struct {
 
 // PullOptions configures a resumable, concurrent, incremental pull from a transfer Server.
 type PullOptions struct {
-	TransferID  string
-	BaseURL     string
-	Token       string
-	DestDir     string
-	Concurrency int
-	Limiter     *RateLimiter
-	PathLabel   string
-	OnManifest  func(*Manifest)
-	OnProgress  func(Progress)
-	OnTouch     func()
-	HTTPClient  *http.Client
-	RetryOn503  int
+	TransferID            string
+	BaseURL               string
+	Token                 string
+	DestDir               string
+	Concurrency           int
+	Limiter               *RateLimiter
+	PathLabel             string
+	ExpectedRootHash      string
+	ExpectedKind          string
+	ExpectedName          string
+	ExpectedTotalBytes    int64
+	HasExpectedTotalBytes bool
+	OnManifest            func(*Manifest)
+	OnProgress            func(Progress)
+	OnTouch               func()
+	HTTPClient            *http.Client
+	RetryOn503            int
 }
 
 // PullResult summarizes a completed pull transfer.
@@ -259,6 +264,20 @@ func (c *Client) Pull(ctx context.Context, opts PullOptions) (*PullResult, error
 		return nil, err
 	}
 
+	// Verify fetched manifest matches user-approved Offer / ShelfItem metadata (prevents bait-and-switch).
+	if opts.ExpectedRootHash != "" && manifest.RootHash != opts.ExpectedRootHash {
+		return nil, fmt.Errorf("%w: manifest root_hash %q does not match expected %q", ErrInvalidManifest, manifest.RootHash, opts.ExpectedRootHash)
+	}
+	if opts.ExpectedKind != "" && manifest.Kind != opts.ExpectedKind {
+		return nil, fmt.Errorf("%w: manifest kind %q does not match expected %q", ErrInvalidManifest, manifest.Kind, opts.ExpectedKind)
+	}
+	if opts.ExpectedName != "" && manifest.Name != opts.ExpectedName {
+		return nil, fmt.Errorf("%w: manifest name %q does not match expected %q", ErrInvalidManifest, manifest.Name, opts.ExpectedName)
+	}
+	if opts.HasExpectedTotalBytes && manifest.TotalBytes != opts.ExpectedTotalBytes {
+		return nil, fmt.Errorf("%w: manifest total_bytes %d does not match expected %d", ErrInvalidManifest, manifest.TotalBytes, opts.ExpectedTotalBytes)
+	}
+
 	// Pre-validate EVERY entry path under DestDir before touching the filesystem.
 	targetPaths := make([]string, len(manifest.Entries))
 	totalChunks := 0
@@ -323,20 +342,23 @@ func (c *Client) Pull(ctx context.Context, opts PullOptions) (*PullResult, error
 		remainingDiskNeed += entry.Size
 	}
 
-	// Account for definite disk allocation needed by large files that don't yet exist at targetPath.
+	// Account for definite disk allocation needed by large files that don't yet exist at targetPath,
+	// using completed chunk bitmaps rather than sparse .lp-part apparent size.
 	for _, idx := range largeIndices {
 		entry := manifest.Entries[idx]
-		if st, err := os.Stat(targetPaths[idx]); err == nil && st.Mode().IsRegular() && st.Size() == entry.Size {
+		if st, err := os.Lstat(targetPaths[idx]); err == nil && st.Mode().IsRegular() && st.Size() == entry.Size {
 			// Might already match 100% (verified inside pullLargeFile before creating .lp-part).
 			continue
 		}
 		need := entry.Size
-		if pst, err := os.Stat(targetPaths[idx] + ".lp-part"); err == nil && pst.Mode().IsRegular() {
-			if pst.Size() >= need {
-				need = 0
-			} else {
-				need -= pst.Size()
+		if rst, ok := loadResumeState(targetPaths[idx]+".lp-state", entry, manifest.ChunkSize); ok {
+			var pendingBytes int64
+			for k, ch := range entry.Chunks {
+				if k < len(rst.Bitmap) && !rst.Bitmap[k] {
+					pendingBytes += ch.Size
+				}
 			}
+			need = pendingBytes
 		}
 		remainingDiskNeed += need
 	}
@@ -588,6 +610,20 @@ func (c *Client) consumeBundleStream(
 	}
 }
 
+func rejectIfSymlink(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refuse symlink %q: %w", path, roomcrypto.ErrUnsafePath)
+	}
+	return nil
+}
+
 func (c *Client) pullLargeFile(
 	ctx context.Context,
 	httpClient *http.Client,
@@ -606,6 +642,11 @@ func (c *Client) pullLargeFile(
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return fmt.Errorf("create parent dir for %q: %w", entry.Path, err)
 	}
+	for _, p := range []string{targetPath, partPath, statePath, statePath + ".tmp"} {
+		if err := rejectIfSymlink(p); err != nil {
+			return err
+		}
+	}
 
 	chunkCount := len(entry.Chunks)
 	bitmap := make([]bool, chunkCount)
@@ -616,7 +657,7 @@ func (c *Client) pullLargeFile(
 	// Resume from an existing valid .lp-state + .lp-part matching FileSHA256 so pausing and
 	// resuming a large-file incremental Mod update NEVER truncates already-downloaded chunks.
 	if st, ok := loadResumeState(statePath, entry, manifest.ChunkSize); ok {
-		if partInfo, err := os.Stat(partPath); err == nil && partInfo.Mode().IsRegular() {
+		if partInfo, err := os.Lstat(partPath); err == nil && partInfo.Mode().IsRegular() {
 			verifyResumePartChunks(partPath, entry.Chunks, st.Bitmap)
 			copy(bitmap, st.Bitmap)
 			resumedFromState = true
@@ -626,9 +667,9 @@ func (c *Client) pullLargeFile(
 	// Case 2: If no valid resume state exists, check existing completed targetPath for full
 	// skip or chunk-level incremental seeding into .lp-part.
 	if !resumedFromState {
-		if st, err := os.Stat(targetPath); err == nil && st.Mode().IsRegular() && st.Size() == entry.Size {
+		if st, err := os.Lstat(targetPath); err == nil && st.Mode().IsRegular() && st.Size() == entry.Size {
 			matched, allMatch := checkExistingFileChunks(targetPath, entry.Chunks)
-			if allMatch {
+			if allMatch && localFileMatchesSHA256(targetPath, entry.Size, entry.SHA256) {
 				tracker.addSkippedChunks(chunkCount, entry.Size)
 				tracker.skippedFiles.Add(1)
 				tracker.addCompletedFile()
@@ -660,12 +701,14 @@ func (c *Client) pullLargeFile(
 	var pending []int
 	var skippedInFile int
 	var skippedBytesInFile int64
+	var remainingChunkBytes int64
 	for k, ch := range entry.Chunks {
 		if bitmap[k] {
 			skippedInFile++
 			skippedBytesInFile += ch.Size
 		} else {
 			pending = append(pending, k)
+			remainingChunkBytes += ch.Size
 		}
 	}
 	if skippedInFile > 0 {
@@ -673,18 +716,17 @@ func (c *Client) pullLargeFile(
 		tracker.emit(StateTransferring, "", false)
 	}
 
-	// Verify free disk space for any remaining unallocated bytes of .lp-part before opening/truncating.
-	var existingPartSize int64
-	if pInfo, err := os.Stat(partPath); err == nil && pInfo.Mode().IsRegular() {
-		existingPartSize = pInfo.Size()
-	}
-	if needBytes := entry.Size - existingPartSize; needBytes > 0 {
-		if err := verifyFreeDiskSpace(opts.DestDir, needBytes); err != nil {
+	// Verify free disk space using uncompleted chunk bytes rather than sparse .lp-part apparent size.
+	if remainingChunkBytes > 0 {
+		if err := verifyFreeDiskSpace(opts.DestDir, remainingChunkBytes); err != nil {
 			return err
 		}
 	}
 
 	// Open or create .lp-part file.
+	if err := rejectIfSymlink(partPath); err != nil {
+		return err
+	}
 	flags := os.O_CREATE | os.O_RDWR
 	partFile, err := os.OpenFile(partPath, flags, 0o644)
 	if err != nil {
@@ -812,8 +854,15 @@ func (c *Client) pullLargeFile(
 		}
 	}
 
-	// All chunks downloaded & verified; close before atomic rename (required on Windows).
+	// All chunks downloaded & verified; close before whole-file SHA-256 verification and atomic rename (required on Windows).
 	closePart()
+
+	if !localFileMatchesSHA256(partPath, entry.Size, entry.SHA256) {
+		return fmt.Errorf("%w: whole-file sha256 mismatch on %q", ErrHashMismatch, entry.Path)
+	}
+	if err := rejectIfSymlink(targetPath); err != nil {
+		return err
+	}
 
 	if err := os.Rename(partPath, targetPath); err != nil {
 		return fmt.Errorf("finalize %q: %w", entry.Path, err)
@@ -993,7 +1042,7 @@ func retryBackoff(attempt int) time.Duration {
 }
 
 func localFileMatchesSHA256(path string, expectedSize int64, expectedSHA256 string) bool {
-	st, err := os.Stat(path)
+	st, err := os.Lstat(path)
 	if err != nil || !st.Mode().IsRegular() || st.Size() != expectedSize {
 		return false
 	}
@@ -1106,6 +1155,12 @@ func checkExistingFileChunks(path string, chunks []ChunkMeta) ([]bool, bool) {
 }
 
 func seedPartFromExisting(existingPath, partPath string, entry FileEntry, matched []bool) error {
+	if err := rejectIfSymlink(existingPath); err != nil {
+		return err
+	}
+	if err := rejectIfSymlink(partPath); err != nil {
+		return err
+	}
 	src, err := os.Open(existingPath)
 	if err != nil {
 		return err
@@ -1139,6 +1194,9 @@ func seedPartFromExisting(existingPath, partPath string, entry FileEntry, matche
 }
 
 func loadResumeState(statePath string, entry FileEntry, chunkSize int64) (*chunkResumeState, bool) {
+	if err := rejectIfSymlink(statePath); err != nil {
+		return nil, false
+	}
 	raw, err := os.ReadFile(statePath)
 	if err != nil {
 		return nil, false
@@ -1156,6 +1214,12 @@ func loadResumeState(statePath string, entry FileEntry, chunkSize int64) (*chunk
 }
 
 func verifyResumePartChunks(partPath string, chunks []ChunkMeta, bitmap []bool) {
+	if err := rejectIfSymlink(partPath); err != nil {
+		for i := range bitmap {
+			bitmap[i] = false
+		}
+		return
+	}
 	f, err := os.Open(partPath)
 	if err != nil {
 		for i := range bitmap {
@@ -1242,6 +1306,12 @@ func saveResumeState(statePath string, st *chunkResumeState) error {
 		return err
 	}
 	tmpPath := statePath + ".tmp"
+	if err := rejectIfSymlink(statePath); err != nil {
+		return err
+	}
+	if err := rejectIfSymlink(tmpPath); err != nil {
+		return err
+	}
 	if err := os.WriteFile(tmpPath, raw, 0o644); err != nil {
 		return err
 	}
@@ -1253,6 +1323,12 @@ func writeFileAtomically(targetPath string, data []byte, mode os.FileMode, mtime
 		return fmt.Errorf("create parent dir: %w", err)
 	}
 	tmpPath := targetPath + ".lp-part"
+	if err := rejectIfSymlink(targetPath); err != nil {
+		return err
+	}
+	if err := rejectIfSymlink(tmpPath); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
@@ -1270,6 +1346,10 @@ func writeFileAtomically(targetPath string, data []byte, mode os.FileMode, mtime
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := rejectIfSymlink(targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		_ = os.Remove(tmpPath)

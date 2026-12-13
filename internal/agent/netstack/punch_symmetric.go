@@ -32,6 +32,7 @@ type PunchPlan struct {
 	PeerNATType    protocol.NATType
 	PeerPortStride int
 	LocalStride    int
+	NoRelay        bool
 }
 
 // StartPunchWithPlan initiates simultaneous UDP hole punching using the negotiated strategy:
@@ -48,7 +49,14 @@ func (b *MagicBind) StartPunchWithPlan(ctx context.Context, plan PunchPlan) {
 		return
 	}
 
-	b.RegisterPeer(plan.PeerID, "", plan.Candidates)
+	if plan.NoRelay {
+		// Never recreate a torn-down shortcut peer; only update candidates if still registered.
+		if !b.UpdateExistingPeerCandidates(plan.PeerID, plan.Candidates, true) {
+			return
+		}
+	} else {
+		b.RegisterPeer(plan.PeerID, "", plan.Candidates)
+	}
 	peerV4 := extractReflexiveIPv4(plan.Candidates)
 	isSymmetric := plan.Strategy != protocol.PunchStandard && peerV4 != nil
 

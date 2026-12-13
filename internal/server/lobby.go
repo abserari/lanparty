@@ -342,6 +342,14 @@ func validateJoinRequest(req *protocol.JoinRoomRequest) error {
 	if len([]rune(req.RoomCode)) > maxRoomCodeLen {
 		return fmt.Errorf("%w: room_code exceeds %d chars", ErrInvalidInput, maxRoomCodeLen)
 	}
+	if strings.HasPrefix(req.RoomCode, lobbyChannelPrefix) {
+		return fmt.Errorf("%w: room_code must not start with %q", ErrInvalidInput, lobbyChannelPrefix)
+	}
+	for _, r := range req.RoomCode {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("%w: room_code must not contain whitespace or control characters", ErrInvalidInput)
+		}
+	}
 	if len([]rune(req.PlayerName)) > maxPlayerNameLen {
 		return fmt.Errorf("%w: player_name exceeds %d chars", ErrInvalidInput, maxPlayerNameLen)
 	}
@@ -619,13 +627,13 @@ func (l *Lobby) MemberPair(roomCode string, peerA, peerB uint64) (*Member, *Memb
 }
 
 // RoomSnapshot returns lightweight metadata for an active game room.
-func (l *Lobby) RoomSnapshot(roomCode string) (exists bool, hasPassword bool, title string, maxPlayers int, hostOnline bool, hostVirtIP string) {
+func (l *Lobby) RoomSnapshot(roomCode string) (exists bool, roomID uint64, hasPassword bool, title string, maxPlayers int, hostOnline bool, hostVirtIP string) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
 	room, ok := l.rooms[roomCode]
 	if !ok {
-		return false, false, "", 0, false, ""
+		return false, 0, false, "", 0, false, ""
 	}
 	title = room.Title
 	if title == "" {
@@ -638,7 +646,7 @@ func (l *Lobby) RoomSnapshot(roomCode string) (exists bool, hasPassword bool, ti
 		hostOnline = !room.Host.Disconnected
 		hostVirtIP = room.Host.VirtualIP
 	}
-	return true, room.Password != "", title, room.MaxPlayers, hostOnline, hostVirtIP
+	return true, room.ID, room.Password != "", title, room.MaxPlayers, hostOnline, hostVirtIP
 }
 
 func memberSortLess(a, b *Member) bool {

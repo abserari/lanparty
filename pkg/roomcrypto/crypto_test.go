@@ -45,6 +45,10 @@ func TestSealAndOpenKey(t *testing.T) {
 	if _, err := OpenKey(eve.Private, alice.Public, nonce, sealed, "room-1:epoch-1"); err == nil {
 		t.Fatalf("expected error on wrong recipient")
 	}
+	// Reflection back to sender claiming it came from recipient must fail.
+	if _, err := OpenKey(alice.Private, bob.Public, nonce, sealed, "room-1:epoch-1"); err == nil {
+		t.Fatalf("expected error on reflected sealed key")
+	}
 }
 
 func TestVoiceCipherEncryptDecryptAndRotation(t *testing.T) {
@@ -53,6 +57,10 @@ func TestVoiceCipherEncryptDecryptAndRotation(t *testing.T) {
 	k2, _ := RandomKey()
 	if err := vc.SetEpochKey(1, k1); err != nil {
 		t.Fatalf("SetEpochKey(1): %v", err)
+	}
+	// Conflicting key for the same epoch must be rejected.
+	if err := vc.SetEpochKey(1, k2); err != ErrEpochConflict {
+		t.Fatalf("expected ErrEpochConflict on same epoch with different key, got %v", err)
 	}
 
 	plain := []byte("opus-encoded-audio-frame-20ms")
@@ -63,6 +71,10 @@ func TestVoiceCipherEncryptDecryptAndRotation(t *testing.T) {
 	if epoch != 1 {
 		t.Fatalf("epoch = %d, want 1", epoch)
 	}
+	_, ctInFlight, err := vc.EncryptVoice(99, 1001, 44, 48960, 0x0011, plain)
+	if err != nil {
+		t.Fatalf("EncryptVoice in-flight: %v", err)
+	}
 
 	got, err := vc.DecryptVoice(99, 1001, epoch, 42, 48000, 0x0011, ct)
 	if err != nil {
@@ -70,6 +82,10 @@ func TestVoiceCipherEncryptDecryptAndRotation(t *testing.T) {
 	}
 	if !bytes.Equal(got, plain) {
 		t.Fatalf("plaintext mismatch")
+	}
+	// Replaying the exact same (sender, epoch, seq) frame must be rejected.
+	if _, err := vc.DecryptVoice(99, 1001, epoch, 42, 48000, 0x0011, ct); err != ErrReplayedFrame {
+		t.Fatalf("expected ErrReplayedFrame on duplicate frame, got %v", err)
 	}
 
 	// Tampered sender ID or flags must fail AAD verification.
@@ -80,12 +96,12 @@ func TestVoiceCipherEncryptDecryptAndRotation(t *testing.T) {
 		t.Fatalf("expected failure with modified flags")
 	}
 
-	// Rotate to epoch 2: epoch 1 frames still decrypt smoothly during transition.
+	// Rotate to epoch 2: in-flight epoch 1 frames still decrypt smoothly during transition.
 	if err := vc.SetEpochKey(2, k2); err != nil {
 		t.Fatalf("SetEpochKey(2): %v", err)
 	}
-	if _, err := vc.DecryptVoice(99, 1001, 1, 42, 48000, 0x0011, ct); err != nil {
-		t.Fatalf("expected epoch 1 frame to still decrypt after rotating to epoch 2: %v", err)
+	if _, err := vc.DecryptVoice(99, 1001, 1, 44, 48960, 0x0011, ctInFlight); err != nil {
+		t.Fatalf("expected in-flight epoch 1 frame to still decrypt after rotating to epoch 2: %v", err)
 	}
 	ep2, ct2, err := vc.EncryptVoice(99, 1001, 43, 48960, 0x0011, plain)
 	if err != nil || ep2 != 2 {
@@ -128,11 +144,15 @@ func TestValidateAndSafeJoinPath(t *testing.T) {
 		"C:\\Windows\\System32\\cmd.exe",
 		"foo:bar",
 		"mods/CON.txt",
+		"mods/CON .txt",
+		"mods/CONIN$.txt",
 		"mods/nul",
 		"mods/COM1.jar",
 		"mods/file\x00.txt",
 		"mods/trailing.",
 		"mods/trailing ",
+		"mods/evil\u202etxt.exe",
+		"mods/bad\xffutf8.txt",
 	}
 	for _, p := range bad {
 		if _, err := ValidateRelativePath(p); err == nil {

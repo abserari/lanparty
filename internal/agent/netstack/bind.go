@@ -180,6 +180,15 @@ type MagicBind struct {
 
 	punchNonceMu sync.Mutex
 	punchNonces  map[punchNonceKey]time.Time
+
+	pathNotifyMu      sync.Mutex
+	pathNotifyQ       []pathChangeItem
+	pathNotifyRunning bool
+}
+
+type pathChangeItem struct {
+	cb  func(PathChangeEvent)
+	evt PathChangeEvent
 }
 
 type punchNonceKey struct {
@@ -692,6 +701,47 @@ func (b *MagicBind) SetRelay(relayAddr *net.UDPAddr, sessionToken uint64) error 
 
 // RegisterPeer registers or updates a logical remote peer and its direct candidate addresses.
 func (b *MagicBind) RegisterPeer(peerID uint64, wgPubKey string, candidates []string) {
+	b.registerPeerInternal(peerID, wgPubKey, candidates, false, false)
+}
+
+// RegisterPeerWithNoRelay atomically registers or updates a peer while enforcing its noRelay flag
+// before the peer ever becomes visible to Send/SetRelayFallback.
+func (b *MagicBind) RegisterPeerWithNoRelay(peerID uint64, wgPubKey string, candidates []string, noRelay bool) {
+	b.registerPeerInternal(peerID, wgPubKey, candidates, true, noRelay)
+}
+
+// UpdateExistingPeerCandidates updates candidates for an already-registered peer without
+// recreating a deleted peer (used by noRelay shortcut punch plans).
+func (b *MagicBind) UpdateExistingPeerCandidates(peerID uint64, candidates []string, enforceNoRelay bool) bool {
+	now := time.Now()
+	parsed := parseCandidates(candidates)
+
+	b.mu.Lock()
+	pe, ok := b.peers[peerID]
+	if !ok {
+		b.mu.Unlock()
+		return false
+	}
+	if enforceNoRelay {
+		pe.noRelay.Store(true)
+		pe.state.ClearRelayFallback(now)
+	}
+	if len(parsed) > 0 {
+		var keep []*net.UDPAddr
+		if active := pe.state.CurrentPathAt(now); active != nil && active.Kind.IsDirect() && active.Addr != nil {
+			keep = append(keep, active.Addr)
+		}
+		if pe.directRemote != nil {
+			keep = append(keep, pe.directRemote)
+		}
+		pe.candidates = appendCappedUDPAddrs(keep, parsed, maxPeerCandidates)
+		b.syncPeerAddrIndexLocked(peerID, pe.candidates)
+	}
+	b.mu.Unlock()
+	return true
+}
+
+func (b *MagicBind) registerPeerInternal(peerID uint64, wgPubKey string, candidates []string, setNoRelay bool, noRelay bool) {
 	now := time.Now()
 	parsed := parseCandidates(candidates)
 
@@ -704,9 +754,16 @@ func (b *MagicBind) RegisterPeer(peerID uint64, wgPubKey string, candidates []st
 			peerID: peerID,
 			state:  st,
 		}
+		if setNoRelay {
+			pe.noRelay.Store(noRelay)
+		}
 		b.peers[peerID] = pe
+	} else if setNoRelay {
+		pe.noRelay.Store(noRelay)
 	}
-	if b.relayAddr != nil && !pe.noRelay.Load() {
+	if pe.noRelay.Load() {
+		pe.state.ClearRelayFallback(now)
+	} else if b.relayAddr != nil {
 		pe.state.SetRelayFallback(b.relayAddr, now)
 	}
 	if len(parsed) > 0 {
@@ -1220,11 +1277,12 @@ func (b *MagicBind) handleRelayedWireGuard(payload []byte) {
 	b.mu.RLock()
 	pe := b.peers[frame.TargetPeerID]
 	b.mu.RUnlock()
-	if pe != nil {
-		pe.rxBytes.Add(uint64(len(frame.Payload)))
-		pe.rxPackets.Add(1)
-		pe.relayRxPackets.Add(1)
+	if pe == nil || pe.noRelay.Load() {
+		return
 	}
+	pe.rxBytes.Add(uint64(len(frame.Payload)))
+	pe.rxPackets.Add(1)
+	pe.relayRxPackets.Add(1)
 	b.deliverWG(frame.TargetPeerID, frame.Payload)
 }
 
@@ -1450,13 +1508,45 @@ func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
 	}
 
 	if cb != nil {
-		cb(PathChangeEvent{
+		b.enqueuePathNotification(cb, PathChangeEvent{
 			PeerID:  pe.peerID,
 			OldKind: oldKind,
 			NewKind: newKind,
 			Addr:    addrStr,
 			RTT:     rtt,
 		})
+	}
+}
+
+func (b *MagicBind) enqueuePathNotification(cb func(PathChangeEvent), evt PathChangeEvent) {
+	b.pathNotifyMu.Lock()
+	if len(b.pathNotifyQ) < 256 {
+		b.pathNotifyQ = append(b.pathNotifyQ, pathChangeItem{cb: cb, evt: evt})
+	}
+	if !b.pathNotifyRunning {
+		b.pathNotifyRunning = true
+		go b.drainPathNotifications()
+	}
+	b.pathNotifyMu.Unlock()
+}
+
+func (b *MagicBind) drainPathNotifications() {
+	for {
+		b.pathNotifyMu.Lock()
+		if len(b.pathNotifyQ) == 0 {
+			b.pathNotifyRunning = false
+			b.pathNotifyMu.Unlock()
+			return
+		}
+		item := b.pathNotifyQ[0]
+		b.pathNotifyQ[0] = pathChangeItem{}
+		b.pathNotifyQ = b.pathNotifyQ[1:]
+		if len(b.pathNotifyQ) == 0 {
+			b.pathNotifyQ = b.pathNotifyQ[:0]
+		}
+		b.pathNotifyMu.Unlock()
+
+		item.cb(item.evt)
 	}
 }
 
@@ -1564,33 +1654,35 @@ func (b *MagicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 
 	remaining := bufs
 	if !disabled && pe != nil {
-		if active := pe.state.CurrentPath(); active != nil {
-			b.maybeNotifyPathChange(pe, active)
-			if active.Kind.IsDirect() && active.Addr != nil {
-				sentAll := true
-				for i, buf := range bufs {
-					if err := b.sendToPeerDirect(pe, active.Addr, buf); err != nil {
-						if active.Kind == PathIPv4Direct {
-							b.clearPeerDirectConn(pe)
-						}
-						next := pe.state.InvalidateKind(active.Kind, time.Now())
-						b.maybeNotifyPathChange(pe, next)
-						remaining = bufs[i:]
-						sentAll = false
-						break
+		active := pe.state.CurrentPath()
+		b.maybeNotifyPathChange(pe, active)
+		if active != nil && active.Kind.IsDirect() && active.Addr != nil {
+			sentAll := true
+			for i, buf := range bufs {
+				if err := b.sendToPeerDirect(pe, active.Addr, buf); err != nil {
+					if active.Kind == PathIPv4Direct {
+						b.clearPeerDirectConn(pe)
 					}
-					pe.txBytes.Add(uint64(len(buf)))
-					pe.txPackets.Add(1)
-					pe.directTxPackets.Add(1)
+					next := pe.state.InvalidateKind(active.Kind, time.Now())
+					b.maybeNotifyPathChange(pe, next)
+					remaining = bufs[i:]
+					sentAll = false
+					break
 				}
-				if sentAll {
-					return nil
-				}
+				pe.txBytes.Add(uint64(len(buf)))
+				pe.txPackets.Add(1)
+				pe.directTxPackets.Add(1)
+			}
+			if sentAll {
+				return nil
 			}
 		}
 	}
 
-	if pe != nil && pe.noRelay.Load() {
+	if pe == nil {
+		return errors.New("peer not registered")
+	}
+	if pe.noRelay.Load() {
 		return errors.New("direct path unavailable and relay disabled for peer")
 	}
 

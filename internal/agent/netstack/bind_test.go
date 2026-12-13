@@ -120,3 +120,90 @@ func TestSelectBestRelayAddr(t *testing.T) {
 		t.Fatalf("much faster IPv4 = %v, want IPv4 %v", got, v4)
 	}
 }
+
+func TestMagicBindPathChangeReentrancyAndNoRelayGuard(t *testing.T) {
+	mux, err := ListenDualStack("127.0.0.1:0", "")
+	if err != nil {
+		t.Fatalf("ListenDualStack: %v", err)
+	}
+	defer mux.Close()
+
+	relaySock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen relaySock: %v", err)
+	}
+	defer relaySock.Close()
+	relayAddr := relaySock.LocalAddr().(*net.UDPAddr)
+
+	bind := NewMagicBind(mux)
+	bind.SetLocalPeerID(1)
+	if err := bind.SetRelay(relayAddr, 999); err != nil {
+		t.Fatalf("SetRelay: %v", err)
+	}
+	// Drain the initial relay keepalive frame emitted by SetRelay.
+	_ = relaySock.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	drain := make([]byte, 256)
+	_, _, _ = relaySock.ReadFromUDP(drain)
+
+	// 1. Unregistered peer must NEVER silently fall back to VPS relay on Send.
+	unregEP, err := bind.ParseEndpoint(FormatPeerEndpoint(777))
+	if err != nil {
+		t.Fatalf("ParseEndpoint: %v", err)
+	}
+	if err := bind.Send([][]byte{[]byte("wg-packet")}, unregEP); err == nil {
+		t.Fatalf("expected Send to unregistered peer to fail, got nil")
+	}
+
+	// 2. noRelay peer with an expired direct path must invoke onPathChange asynchronously so
+	//    re-entrant RemovePeer inside the callback does NOT deadlock MagicBind.Send, and must NOT relay.
+	const peerID = uint64(42)
+	bind.RegisterPeer(peerID, "pub-42", []string{"127.0.0.1:59999"})
+	bind.SetPeerNoRelay(peerID, true)
+	directAddr, _ := net.ResolveUDPAddr("udp4", "127.0.0.1:59999")
+	bind.mu.Lock()
+	p := bind.peers[peerID]
+	p.state.UpdateCandidate(PathLAN, directAddr, 2*time.Millisecond, time.Now().Add(-DefaultPathStaleTimeout-time.Second))
+	p.lastNotified.Store(uint32(PathLAN))
+	bind.mu.Unlock()
+
+	cbDone := make(chan PathChangeEvent, 1)
+	bind.SetOnPathChange(func(evt PathChangeEvent) {
+		// Re-entrantly mutate bind state (mimics shortcut.Manager.HandlePathChange -> RemovePeer).
+		bind.RemovePeer(evt.PeerID)
+		cbDone <- evt
+	})
+
+	ep, err := bind.ParseEndpoint(FormatPeerEndpoint(peerID))
+	if err != nil {
+		t.Fatalf("ParseEndpoint: %v", err)
+	}
+	sendDone := make(chan error, 1)
+	go func() {
+		sendDone <- bind.Send([][]byte{[]byte("wg-direct-only")}, ep)
+	}()
+
+	select {
+	case err := <-sendDone:
+		if err == nil {
+			t.Fatalf("expected Send to expired noRelay peer to fail without relaying")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("DEADLOCK: MagicBind.Send blocked waiting on re-entrant onPathChange callback")
+	}
+
+	select {
+	case evt := <-cbDone:
+		if evt.PeerID != peerID || evt.NewKind != PathUnknown {
+			t.Fatalf("unexpected path change event: %+v", evt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for async onPathChange callback")
+	}
+
+	// Verify nothing was leaked to the relay socket.
+	_ = relaySock.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+	buf := make([]byte, 256)
+	if n, _, err := relaySock.ReadFromUDP(buf); err == nil && n > 0 {
+		t.Fatalf("noRelay/unregistered Send leaked %d bytes to VPS relay", n)
+	}
+}

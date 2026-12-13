@@ -35,6 +35,10 @@ const (
 
 	bundlePrecheckMaxBytes = 16 << 20
 	maxBundleRequestBody   = 4 << 20
+	maxRequestsPerToken    = 8
+	maxBundleFilesPerReq   = 256
+	serverIdleTimeout      = 60 * time.Second
+	serverRequestTimeout   = 2 * time.Minute
 )
 
 var (
@@ -61,10 +65,12 @@ type Grant struct {
 }
 
 type storedGrant struct {
-	grant     Grant
-	key       [32]byte
-	ttl       time.Duration
-	expiresAt time.Time
+	grant        Grant
+	key          [32]byte
+	ttl          time.Duration
+	expiresAt    time.Time
+	manifestJSON []byte
+	manifestGzip []byte
 }
 
 type activeDownload struct {
@@ -143,6 +149,7 @@ func (s *Server) Serve(bindIP string) (uint16, error) {
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       serverIdleTimeout,
 	}
 	s.listener = ln
 	s.httpSrv = srv
@@ -234,6 +241,20 @@ func (s *Server) RegisterGrant(g Grant) (string, error) {
 		g.Token = tok
 	}
 
+	rawManifest, err := json.Marshal(g.Manifest)
+	if err != nil {
+		return "", fmt.Errorf("marshal grant manifest: %w", err)
+	}
+	var gzManifest []byte
+	if len(rawManifest) >= BundleGzipMinSize {
+		var buf bytes.Buffer
+		if gz, gerr := gzip.NewWriterLevel(&buf, gzip.BestSpeed); gerr == nil {
+			if _, werr := gz.Write(rawManifest); werr == nil && gz.Close() == nil && buf.Len() < len(rawManifest) {
+				gzManifest = buf.Bytes()
+			}
+		}
+	}
+
 	now := time.Now()
 	ttl := g.TTL
 	if ttl <= 0 {
@@ -257,10 +278,12 @@ func (s *Server) RegisterGrant(g Grant) (string, error) {
 	s.mu.Lock()
 	s.pruneExpiredLocked(now)
 	s.grants[key] = &storedGrant{
-		grant:     g,
-		key:       key,
-		ttl:       ttl,
-		expiresAt: g.ExpiresAt,
+		grant:        g,
+		key:          key,
+		ttl:          ttl,
+		expiresAt:    g.ExpiresAt,
+		manifestJSON: rawManifest,
+		manifestGzip: gzManifest,
 	}
 	s.mu.Unlock()
 	return g.Token, nil
@@ -339,10 +362,10 @@ func (s *Server) pruneExpiredLocked(now time.Time) {
 	}
 }
 
-func (s *Server) authenticate(r *http.Request) (Grant, [32]byte, bool) {
+func (s *Server) authenticate(r *http.Request) (Grant, [32]byte, []byte, []byte, bool) {
 	rawToken := r.Header.Get(TransferTokenHeader)
 	if rawToken == "" {
-		return Grant{}, [32]byte{}, false
+		return Grant{}, [32]byte{}, nil, nil, false
 	}
 	key := sha256.Sum256([]byte(rawToken))
 	now := time.Now()
@@ -351,16 +374,16 @@ func (s *Server) authenticate(r *http.Request) (Grant, [32]byte, bool) {
 	sg, ok := s.grants[key]
 	if !ok || sg == nil {
 		s.mu.Unlock()
-		return Grant{}, [32]byte{}, false
+		return Grant{}, [32]byte{}, nil, nil, false
 	}
 	if subtle.ConstantTimeCompare([]byte(rawToken), []byte(sg.grant.Token)) != 1 {
 		s.mu.Unlock()
-		return Grant{}, [32]byte{}, false
+		return Grant{}, [32]byte{}, nil, nil, false
 	}
 	if now.After(sg.expiresAt) {
 		delete(s.grants, key)
 		s.mu.Unlock()
-		return Grant{}, [32]byte{}, false
+		return Grant{}, [32]byte{}, nil, nil, false
 	}
 	// Sliding Grant TTL: extend expiry on every valid authenticated request so
 	// large multi-hour game transfers never expire mid-transfer.
@@ -369,8 +392,10 @@ func (s *Server) authenticate(r *http.Request) (Grant, [32]byte, bool) {
 		sg.grant.ExpiresAt = sg.expiresAt
 	}
 	g := sg.grant
+	rawManifest := sg.manifestJSON
+	gzManifest := sg.manifestGzip
 	s.mu.Unlock()
-	return g, key, true
+	return g, key, rawManifest, gzManifest, true
 }
 
 func (s *Server) notifyActivity(g Grant, bytesServed int64) {
@@ -390,6 +415,9 @@ func (s *Server) acquireDownloadSlot(key [32]byte, shareID string, grantMax int)
 	defer s.mu.Unlock()
 
 	if ad, exists := s.activeTokens[key]; exists && ad.requests > 0 {
+		if ad.requests >= maxRequestsPerToken {
+			return false
+		}
 		ad.requests++
 		return true
 	}
@@ -424,31 +452,31 @@ func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	g, _, ok := s.authenticate(r)
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(serverRequestTimeout))
+
+	g, _, raw, gzRaw, ok := s.authenticate(r)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	s.notifyActivity(g, 0)
 
-	raw, err := json.Marshal(g.Manifest)
-	if err != nil {
-		http.Error(w, "marshal manifest failed", http.StatusInternalServerError)
-		return
+	if len(raw) == 0 {
+		var err error
+		raw, err = json.Marshal(g.Manifest)
+		if err != nil {
+			http.Error(w, "marshal manifest failed", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	if acceptsGzip(r) && len(raw) >= BundleGzipMinSize {
-		var buf bytes.Buffer
-		gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-		if err == nil {
-			if _, werr := gz.Write(raw); werr == nil && gz.Close() == nil {
-				w.Header().Set("Content-Encoding", "gzip")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(buf.Bytes())
-				return
-			}
-		}
+	if acceptsGzip(r) && len(gzRaw) > 0 {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gzRaw)
+		return
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
@@ -486,7 +514,10 @@ func (s *Server) handleChunk(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	g, key, ok := s.authenticate(r)
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(serverRequestTimeout))
+
+	g, key, _, _, ok := s.authenticate(r)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -568,17 +599,15 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	g, key, ok := s.authenticate(r)
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+	_ = rc.SetWriteDeadline(time.Now().Add(serverRequestTimeout))
+
+	g, key, _, _, ok := s.authenticate(r)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if !s.acquireDownloadSlot(key, g.ShareID, g.MaxConcurrent) {
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "max concurrent downloads reached", http.StatusServiceUnavailable)
-		return
-	}
-	defer s.releaseDownloadSlot(key)
 
 	var req bundleRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxBundleRequestBody)).Decode(&req); err != nil {
@@ -589,21 +618,39 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "empty file list", http.StatusBadRequest)
 		return
 	}
+	if len(req.Files) > maxBundleFilesPerReq {
+		http.Error(w, "too many files in bundle request", http.StatusBadRequest)
+		return
+	}
 
 	entries := g.Manifest.Entries
+	seen := make(map[int]struct{}, len(req.Files))
 	for _, idx := range req.Files {
 		if idx < 0 || idx >= len(entries) {
 			http.Error(w, "file index out of range", http.StatusBadRequest)
 			return
 		}
-		if entries[idx].Size > MaxBundlePayloadLen {
+		if _, dup := seen[idx]; dup {
+			http.Error(w, "duplicate file index in bundle", http.StatusBadRequest)
+			return
+		}
+		seen[idx] = struct{}{}
+		entry := entries[idx]
+		if entry.IsChunked() || entry.Size > bundlePrecheckMaxBytes || entry.Size > MaxBundlePayloadLen {
 			http.Error(w, "file too large for bundle", http.StatusBadRequest)
 			return
 		}
 	}
 
+	if !s.acquireDownloadSlot(key, g.ShareID, g.MaxConcurrent) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "max concurrent downloads reached", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.releaseDownloadSlot(key)
+
 	// Pre-verify up to bundlePrecheckMaxBytes before writing HTTP 200 so modified files
-	// cleanly yield 409 Conflict for standard client batches.
+	// cleanly yield 409 Conflict for standard client batches while strictly bounding memory.
 	type readyEntry struct {
 		idx          int
 		data         []byte
@@ -615,7 +662,7 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 
 	for i, idx := range req.Files {
 		entry := entries[idx]
-		if preloadedBytes > 0 && preloadedBytes+entry.Size > bundlePrecheckMaxBytes {
+		if preloadedBytes+entry.Size > bundlePrecheckMaxBytes {
 			streamFrom = i
 			break
 		}
@@ -686,6 +733,17 @@ func resolveGrantFilePath(g Grant, entryPath string) (string, error) {
 }
 
 func readAndVerifyChunk(fullPath string, expectedFileSize int64, chunk ChunkMeta) ([]byte, bool, error) {
+	lst, err := os.Lstat(fullPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, true, err
+		}
+		return nil, false, err
+	}
+	if lst.Mode()&os.ModeSymlink != 0 || !lst.Mode().IsRegular() {
+		return nil, true, roomcrypto.ErrUnsafePath
+	}
+
 	f, err := os.Open(fullPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -699,7 +757,7 @@ func readAndVerifyChunk(fullPath string, expectedFileSize int64, chunk ChunkMeta
 	if err != nil {
 		return nil, false, err
 	}
-	if st.Size() != expectedFileSize {
+	if !st.Mode().IsRegular() || st.Size() != expectedFileSize {
 		return nil, true, nil
 	}
 
@@ -720,6 +778,17 @@ func readAndVerifyChunk(fullPath string, expectedFileSize int64, chunk ChunkMeta
 }
 
 func readAndVerifyWholeFile(fullPath string, entry FileEntry) ([]byte, bool, error) {
+	lst, err := os.Lstat(fullPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, true, err
+		}
+		return nil, false, err
+	}
+	if lst.Mode()&os.ModeSymlink != 0 || !lst.Mode().IsRegular() {
+		return nil, true, roomcrypto.ErrUnsafePath
+	}
+
 	f, err := os.Open(fullPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -733,7 +802,7 @@ func readAndVerifyWholeFile(fullPath string, entry FileEntry) ([]byte, bool, err
 	if err != nil {
 		return nil, false, err
 	}
-	if st.Size() != entry.Size {
+	if !st.Mode().IsRegular() || st.Size() != entry.Size {
 		return nil, true, nil
 	}
 

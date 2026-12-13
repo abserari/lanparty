@@ -405,8 +405,27 @@ func computeRootHash(m *Manifest) string {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
-// ValidateManifest checks structural integrity and validates every entry path against
-// path traversal, drive letters, and Windows reserved device names.
+const (
+	MaxChunkSize       = 16 << 20 // 16 MiB upper bound on manifest chunk size
+	maxManifestEntries = 200_000
+	maxChunksPerFile   = 250_000
+)
+
+func isValidHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateManifest checks structural integrity, RootHash consistency, overflow/memory bounds,
+// and validates every entry path against path traversal, drive letters, and Windows reserved device names.
 func ValidateManifest(m *Manifest) error {
 	if m == nil {
 		return fmt.Errorf("%w: nil manifest", ErrInvalidManifest)
@@ -417,11 +436,25 @@ func ValidateManifest(m *Manifest) error {
 	if m.Kind != "file" && m.Kind != "directory" {
 		return fmt.Errorf("%w: invalid kind %q", ErrInvalidManifest, m.Kind)
 	}
-	if m.ChunkSize <= 0 {
+	if m.Name == "" || strings.ContainsAny(m.Name, "/\\") {
+		return fmt.Errorf("%w: invalid manifest name %q", ErrInvalidManifest, m.Name)
+	}
+	if _, err := roomcrypto.ValidateRelativePath(m.Name); err != nil {
+		return fmt.Errorf("%w: unsafe manifest name %q", ErrInvalidManifest, m.Name)
+	}
+	if m.ChunkSize <= 0 || m.ChunkSize > MaxChunkSize {
 		return fmt.Errorf("%w: invalid chunk_size %d", ErrInvalidManifest, m.ChunkSize)
 	}
 	if m.FileCount != len(m.Entries) {
 		return fmt.Errorf("%w: file_count %d != entries %d", ErrInvalidManifest, m.FileCount, len(m.Entries))
+	}
+	if len(m.Entries) > maxManifestEntries {
+		return fmt.Errorf("%w: entry count %d exceeds limit %d", ErrInvalidManifest, len(m.Entries), maxManifestEntries)
+	}
+	if m.Kind == "file" {
+		if len(m.Entries) != 1 || m.Entries[0].Path != m.Name {
+			return fmt.Errorf("%w: single-file manifest must contain exactly one entry matching name %q", ErrInvalidManifest, m.Name)
+		}
 	}
 
 	seen := make(map[string]struct{}, len(m.Entries))
@@ -443,32 +476,46 @@ func ValidateManifest(m *Manifest) error {
 		if e.Size < 0 {
 			return fmt.Errorf("%w: negative size on %q", ErrInvalidManifest, e.Path)
 		}
-		if len(e.SHA256) != 64 {
+		if !isValidHexSHA256(e.SHA256) {
 			return fmt.Errorf("%w: invalid sha256 on %q", ErrInvalidManifest, e.Path)
+		}
+		if e.Size > (1<<63-1)-sumBytes {
+			return fmt.Errorf("%w: total_bytes overflow", ErrInvalidManifest)
 		}
 		sumBytes += e.Size
 
 		if len(e.Chunks) > 0 {
+			if len(e.Chunks) > maxChunksPerFile {
+				return fmt.Errorf("%w: chunk count %d exceeds limit on %q", ErrInvalidManifest, len(e.Chunks), e.Path)
+			}
 			var expectedOffset int64
 			for ci, c := range e.Chunks {
 				if c.Index != ci {
 					return fmt.Errorf("%w: chunk index mismatch on %q", ErrInvalidManifest, e.Path)
 				}
-				if c.Offset != expectedOffset || c.Size <= 0 {
+				if c.Offset != expectedOffset || c.Size <= 0 || c.Size > m.ChunkSize {
 					return fmt.Errorf("%w: invalid chunk offset/size on %q chunk %d", ErrInvalidManifest, e.Path, ci)
 				}
-				if len(c.SHA256) != 64 {
+				if !isValidHexSHA256(c.SHA256) {
 					return fmt.Errorf("%w: invalid chunk sha256 on %q chunk %d", ErrInvalidManifest, e.Path, ci)
+				}
+				if c.Size > (1<<63-1)-expectedOffset {
+					return fmt.Errorf("%w: chunk offset overflow on %q", ErrInvalidManifest, e.Path)
 				}
 				expectedOffset += c.Size
 			}
 			if expectedOffset != e.Size {
 				return fmt.Errorf("%w: chunk sizes sum %d != file size %d on %q", ErrInvalidManifest, expectedOffset, e.Size, e.Path)
 			}
+		} else if e.Size > MaxBundlePayloadLen {
+			return fmt.Errorf("%w: unchunked file %q size %d exceeds limit %d", ErrInvalidManifest, e.Path, e.Size, MaxBundlePayloadLen)
 		}
 	}
 	if sumBytes != m.TotalBytes {
 		return fmt.Errorf("%w: total_bytes %d != sum %d", ErrInvalidManifest, m.TotalBytes, sumBytes)
+	}
+	if wantRoot := computeRootHash(m); m.RootHash != wantRoot {
+		return fmt.Errorf("%w: root_hash mismatch", ErrInvalidManifest)
 	}
 	return nil
 }
