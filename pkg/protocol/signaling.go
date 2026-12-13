@@ -499,6 +499,7 @@ type VoiceRouteUpdate struct {
 	VPSRelayAddr   string       `json:"vps_relay_addr,omitempty"`
 	VPSChannelID   uint64       `json:"vps_channel_id"`
 	KeyCoordinator uint64       `json:"key_coordinator_peer_id"`
+	MinKeyEpoch    uint16       `json:"min_key_epoch,omitempty"`
 	HostOnline     bool         `json:"host_online"`
 	ForceVPS       bool         `json:"force_vps,omitempty"`
 }

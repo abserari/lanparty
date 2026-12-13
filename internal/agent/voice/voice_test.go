@@ -1687,3 +1687,173 @@ func TestJitterBufferDiscontinuityResyncAndEngineHardening(t *testing.T) {
 		t.Fatalf("expected failed E2EE key distribution to be retried and succeed, got attempts=%d delivered=%v", attempts.Load(), delivered.Load())
 	}
 }
+
+func TestVoiceEngineCoordinatorHandoffMinKeyEpochNoConflict(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const vpsChannelID uint64 = 4242
+	const chanID = "HANDOFF-EPOCH-TEST"
+
+	vpsSFU, err := NewHostSFU("127.0.0.1:0", vpsChannelID)
+	if err != nil {
+		t.Fatalf("start mock vpsSFU: %v", err)
+	}
+	defer vpsSFU.Close()
+	vpsSFU.SetMembers([]uint64{1, 2})
+
+	var (
+		hostEng, guestEng *VoiceEngine
+		keyErrMu          sync.Mutex
+		keyErrors         []error
+	)
+
+	sendSig := func(fromPeer uint64) SignalingSender {
+		return func(msgType protocol.MessageType, payload any) error {
+			if msgType != protocol.MsgVoiceKeyDistribute {
+				return nil
+			}
+			evt := payload.(protocol.VoiceKeyDistribute)
+			evt.FromPeerID = fromPeer
+			var err error
+			if evt.TargetPeerID == 2 && guestEng != nil {
+				evt.FromPubKey = hostEng.PublicKeyBase64()
+				err = guestEng.HandleKeyDistribute(evt)
+			} else if evt.TargetPeerID == 1 && hostEng != nil {
+				evt.FromPubKey = guestEng.PublicKeyBase64()
+				err = hostEng.HandleKeyDistribute(evt)
+			}
+			if err != nil {
+				keyErrMu.Lock()
+				keyErrors = append(keyErrors, err)
+				keyErrMu.Unlock()
+			}
+			return err
+		}
+	}
+
+	guestEng, err = NewEngine(Config{
+		LocalPeerID:   2,
+		SessionToken:  2002,
+		SendSignaling: sendSig(2),
+	})
+	if err != nil {
+		t.Fatalf("new guestEng: %v", err)
+	}
+	defer guestEng.Close()
+
+	hostEng, err = NewEngine(Config{
+		LocalPeerID:   1,
+		SessionToken:  1001,
+		SendSignaling: sendSig(1),
+	})
+	if err != nil {
+		t.Fatalf("new hostEng: %v", err)
+	}
+	defer hostEng.Close()
+
+	if err := guestEng.Start(ctx); err != nil {
+		t.Fatalf("start guestEng: %v", err)
+	}
+	if err := hostEng.Start(ctx); err != nil {
+		t.Fatalf("start hostEng: %v", err)
+	}
+
+	// 1. Guest joins room voice first (Host not in voice yet) -> Guest initializes Epoch 1.
+	guestEng.ApplyRoster(protocol.VoiceRosterEvent{
+		ChannelID: chanID,
+		Members: []protocol.VoiceMember{
+			{PeerID: 2, PlayerName: "Guest", VoicePubKey: guestEng.PublicKeyBase64(), IsHost: false},
+		},
+	})
+	guestEng.ApplyRouteUpdate(protocol.VoiceRouteUpdate{
+		ChannelID:      chanID,
+		ActiveHub:      protocol.VoiceHubVPS,
+		Reason:         protocol.VoiceReasonHostDegraded,
+		VPSRelayAddr:   vpsSFU.Addr().String(),
+		VPSChannelID:   vpsChannelID,
+		KeyCoordinator: 2,
+		MinKeyEpoch:    1,
+		HostOnline:     true,
+	})
+	if got := guestEng.CurrentEpoch(); got != 1 {
+		t.Fatalf("guest initial epoch = %d, want 1", got)
+	}
+
+	// 2. Host joins later -> server transfers KeyCoordinator to Host with MinKeyEpoch=2.
+	//    Host must start at Epoch 2 (never colliding with Guest's Epoch 1).
+	fullRoster := protocol.VoiceRosterEvent{
+		ChannelID: chanID,
+		Members: []protocol.VoiceMember{
+			{PeerID: 1, PlayerName: "Host", VoicePubKey: hostEng.PublicKeyBase64(), IsHost: true},
+			{PeerID: 2, PlayerName: "Guest", VoicePubKey: guestEng.PublicKeyBase64(), IsHost: false},
+		},
+	}
+	handoffRoute := protocol.VoiceRouteUpdate{
+		ChannelID:      chanID,
+		ActiveHub:      protocol.VoiceHubVPS,
+		Reason:         protocol.VoiceReasonHostDegraded,
+		VPSRelayAddr:   vpsSFU.Addr().String(),
+		VPSChannelID:   vpsChannelID,
+		KeyCoordinator: 1,
+		MinKeyEpoch:    2,
+		HostOnline:     true,
+	}
+
+	// Guest receives updated roster & route before Host distributes Epoch 2 key.
+	guestEng.ApplyRoster(fullRoster)
+	guestEng.ApplyRouteUpdate(handoffRoute)
+	hostEng.ApplyRoster(fullRoster)
+	hostEng.ApplyRouteUpdate(handoffRoute)
+
+	keyErrMu.Lock()
+	errsCopy := append([]error(nil), keyErrors...)
+	keyErrMu.Unlock()
+	if len(errsCopy) > 0 {
+		t.Fatalf("unexpected key distribution errors during coordinator handoff: %v", errsCopy)
+	}
+	if hostEng.CurrentEpoch() != 2 || guestEng.CurrentEpoch() != 2 {
+		t.Fatalf("expected both peers converged on epoch 2 after handoff, got host=%d guest=%d",
+			hostEng.CurrentEpoch(), guestEng.CurrentEpoch())
+	}
+
+	// 3. Verify bidirectional E2EE voice flows cleanly over VPS SFU on Epoch 2.
+	time.Sleep(100 * time.Millisecond)
+	var hostHeardGuest, guestHeardHost bool
+	for i := 0; i < 16; i++ {
+		frameH := generateSine48k(440.0, 12000.0, i*FrameSamples, FrameSamples)
+		frameG := generateSine48k(660.0, 12000.0, i*FrameSamples, FrameSamples)
+		if err := hostEng.FeedCapturePCM(frameH); err != nil {
+			t.Fatalf("host FeedCapturePCM: %v", err)
+		}
+		if err := guestEng.FeedCapturePCM(frameG); err != nil {
+			t.Fatalf("guest FeedCapturePCM: %v", err)
+		}
+		time.Sleep(15 * time.Millisecond)
+		if FrameRMS(guestEng.PullPlaybackPCM()) > 0.02 {
+			guestHeardHost = true
+		}
+		if FrameRMS(hostEng.PullPlaybackPCM()) > 0.02 {
+			hostHeardGuest = true
+		}
+		if hostHeardGuest && guestHeardHost {
+			break
+		}
+	}
+	if !hostHeardGuest || !guestHeardHost {
+		t.Fatalf("bidirectional audio failed after coordinator handoff: hostHeardGuest=%v guestHeardHost=%v",
+			hostHeardGuest, guestHeardHost)
+	}
+
+	// 4. Verify RotateKey honors a higher MinKeyEpoch from server (e.g. jump to 5).
+	hostEng.mu.Lock()
+	hostEng.serverRoute.MinKeyEpoch = 5
+	hostEng.mu.Unlock()
+	if err := hostEng.RotateKey(); err != nil {
+		t.Fatalf("RotateKey with MinKeyEpoch=5: %v", err)
+	}
+	if hostEng.CurrentEpoch() != 5 || guestEng.CurrentEpoch() != 5 {
+		t.Fatalf("expected both peers on epoch 5 after RotateKey, got host=%d guest=%d",
+			hostEng.CurrentEpoch(), guestEng.CurrentEpoch())
+	}
+}

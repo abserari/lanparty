@@ -1786,28 +1786,52 @@ func (e *VoiceEngine) ensureStandaloneMuxLocked() error {
 	return nil
 }
 
+func voiceEpochAhead(candidate, current uint16) bool {
+	if candidate == 0 || candidate == current {
+		return false
+	}
+	return uint16(candidate-current) < 0x8000
+}
+
+func nextNonZeroEpoch(ep uint16) uint16 {
+	ep++
+	if ep == 0 {
+		return 1
+	}
+	return ep
+}
+
 func (e *VoiceEngine) ensureAndCollectKeysLocked() []keyDistMsg {
+	minEp := e.serverRoute.MinKeyEpoch
 	ep, key, ok := e.cipher.CurrentEpoch()
-	if !ok {
+	if !ok || (minEp != 0 && voiceEpochAhead(minEp, ep)) {
+		nextEp := minEp
+		if nextEp == 0 {
+			nextEp = 1
+		}
+		if ok && !voiceEpochAhead(nextEp, ep) {
+			nextEp = nextNonZeroEpoch(ep)
+		}
 		newKey, err := roomcrypto.RandomKey()
 		if err != nil {
 			return nil
 		}
-		ep = 1
-		if err := e.cipher.SetEpochKey(ep, newKey); err != nil {
+		if err := e.cipher.SetEpochKey(nextEp, newKey); err != nil {
 			return nil
 		}
 		e.txEpochFrames = 0
+		e.distributedKeys = make(map[uint64]distributedKeyRecord)
+		ep = nextEp
 		key = newKey
 	}
 	return e.sealKeysForPeersLocked(ep, key)
 }
 
 func (e *VoiceEngine) rotateKeyLocked() ([]keyDistMsg, error) {
-	curEp, _, _ := e.cipher.CurrentEpoch()
-	nextEp := curEp + 1
-	if nextEp == 0 {
-		nextEp = 1
+	curEp, _, ok := e.cipher.CurrentEpoch()
+	nextEp := nextNonZeroEpoch(curEp)
+	if minEp := e.serverRoute.MinKeyEpoch; minEp != 0 && (!ok || voiceEpochAhead(minEp, nextEp)) {
+		nextEp = minEp
 	}
 	newKey, err := roomcrypto.RandomKey()
 	if err != nil {

@@ -1971,3 +1971,142 @@ func TestRoomCodeReuseIsolatesVoiceChannelAndHostRosterSync(t *testing.T) {
 		t.Fatalf("non-voice HostB did not receive clean Room B voice roster: %+v", hostBRoster)
 	}
 }
+
+func TestVoiceCoordinatorStickyAndMinKeyEpochOnHandoff(t *testing.T) {
+	// 1. Deterministic unit check: incumbent non-host KeyCoordinator stays sticky even when
+	//    a newly joining peer has a strictly lower PeerID.
+	ch := &VoiceChannelState{
+		ChannelID: "lobby:sticky",
+		IsLobby:   true,
+		Members: map[uint64]*voiceMemberEntry{
+			100: {Member: protocol.VoiceMember{PeerID: 100}},
+		},
+	}
+	ch.recomputeRouteLocked()
+	if ch.KeyCoordinator != 100 || ch.MinKeyEpoch != 1 {
+		t.Fatalf("initial lobby state = (coord=%d, minEpoch=%d), want (100, 1)", ch.KeyCoordinator, ch.MinKeyEpoch)
+	}
+	ch.Members[5] = &voiceMemberEntry{Member: protocol.VoiceMember{PeerID: 5}}
+	ch.recomputeRouteLocked()
+	if ch.KeyCoordinator != 100 || ch.MinKeyEpoch != 1 {
+		t.Fatalf("after lower PeerID joined, state = (coord=%d, minEpoch=%d), want sticky (100, 1)", ch.KeyCoordinator, ch.MinKeyEpoch)
+	}
+
+	// 2. Full server signaling test: Guest joins before Host -> Guest B joins & leaves (departure
+	//    bumps MinKeyEpoch in lockstep even when Guest A is left alone) -> Host joins (takes
+	//    KeyCoordinator and bumps MinKeyEpoch again) -> Host distributes Epoch 7 -> Host leaves
+	//    (failover elects Guest A at MinKeyEpoch 8).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.ReconnectGrace = 60 * time.Millisecond
+
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostWS := dialTestWS(t, httpAddr)
+	defer hostWS.Close()
+	sendEnvelope(t, hostWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "epoch-room", Role: protocol.RoleHost, PlayerName: "Host", WGPubKey: "h-wg",
+	})
+	hostRoom, _ := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, hostWS, protocol.MsgRoomJoined))
+
+	guestAWS := dialTestWS(t, httpAddr)
+	defer guestAWS.Close()
+	sendEnvelope(t, guestAWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "epoch-room", Role: protocol.RoleGuest, PlayerName: "GuestA", WGPubKey: "ga-wg",
+	})
+	guestARoom, _ := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, guestAWS, protocol.MsgRoomJoined))
+
+	guestBWS := dialTestWS(t, httpAddr)
+	defer guestBWS.Close()
+	sendEnvelope(t, guestBWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "epoch-room", Role: protocol.RoleGuest, PlayerName: "GuestB", WGPubKey: "gb-wg",
+	})
+	_ = readUntilType(t, guestBWS, protocol.MsgRoomJoined)
+
+	// Guest A joins room voice first (Host is not in voice yet) -> Guest A is coordinator at MinKeyEpoch 1.
+	sendEnvelope(t, guestAWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "epoch-room", VoicePubKey: "ga-vpk",
+	})
+	gaVoice, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, guestAWS, protocol.MsgVoiceJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gaVoice.Route.KeyCoordinator != guestARoom.PeerID || gaVoice.Route.MinKeyEpoch != 1 {
+		t.Fatalf("GuestA initial route = %+v, want coord=%d min_key_epoch=1", gaVoice.Route, guestARoom.PeerID)
+	}
+
+	// Guest B joins -> Guest A MUST remain sticky KeyCoordinator at MinKeyEpoch 1.
+	sendEnvelope(t, guestBWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "epoch-room", VoicePubKey: "gb-vpk",
+	})
+	gbVoice, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, guestBWS, protocol.MsgVoiceJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gbVoice.Route.KeyCoordinator != guestARoom.PeerID || gbVoice.Route.MinKeyEpoch != 1 {
+		t.Fatalf("GuestB joined route = %+v, want sticky coord=%d min_key_epoch=1", gbVoice.Route, guestARoom.PeerID)
+	}
+	_ = readUntilType(t, guestAWS, protocol.MsgVoiceRoster)
+
+	// Guest B leaves -> Guest A remains coordinator, and MinKeyEpoch advances to 2 in lockstep
+	// with Guest A's local departure key rotation.
+	sendEnvelope(t, guestBWS, protocol.MsgVoiceLeave, protocol.VoiceLeaveRequest{ChannelID: "epoch-room"})
+	_ = readUntilType(t, guestAWS, protocol.MsgVoiceRoster)
+	gaAfterLeave, err := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](readUntilType(t, guestAWS, protocol.MsgVoiceRouteUpdate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gaAfterLeave.KeyCoordinator != guestARoom.PeerID || gaAfterLeave.MinKeyEpoch != 2 {
+		t.Fatalf("route after GuestB left = %+v, want coord=%d min_key_epoch=2", gaAfterLeave, guestARoom.PeerID)
+	}
+
+	// Host now joins room voice -> KeyCoordinator transfers to Host and MinKeyEpoch advances to 3.
+	sendEnvelope(t, hostWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "epoch-room", VoicePubKey: "host-vpk",
+	})
+	hostVoice, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, hostWS, protocol.MsgVoiceJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hostVoice.Route.KeyCoordinator != hostRoom.PeerID || hostVoice.Route.MinKeyEpoch != 3 {
+		t.Fatalf("Host join route = %+v, want coord=%d min_key_epoch=3", hostVoice.Route, hostRoom.PeerID)
+	}
+	gaOnHostJoin, err := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](readUntilType(t, guestAWS, protocol.MsgVoiceRouteUpdate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gaOnHostJoin.KeyCoordinator != hostRoom.PeerID || gaOnHostJoin.MinKeyEpoch != 3 {
+		t.Fatalf("GuestA route on Host join = %+v, want coord=%d min_key_epoch=3", gaOnHostJoin, hostRoom.PeerID)
+	}
+
+	// Host distributes Epoch 7 to Guest A -> server tracks MinKeyEpoch=7.
+	sendEnvelope(t, hostWS, protocol.MsgVoiceKeyDistribute, protocol.VoiceKeyDistribute{
+		ChannelID:    "epoch-room",
+		TargetPeerID: guestARoom.PeerID,
+		Epoch:        7,
+		NonceBase64:  "bm9uY2U=",
+		SealedKeyB64: "c2VhbGVkLWtleQ==",
+	})
+	keyEvt, err := protocol.UnmarshalPayload[protocol.VoiceKeyDistribute](readUntilType(t, guestAWS, protocol.MsgVoiceKeyDistribute))
+	if err != nil || keyEvt.Epoch != 7 {
+		t.Fatalf("expected GuestA to receive epoch 7 key distribution, got %+v err=%v", keyEvt, err)
+	}
+
+	// Host disconnects -> failover elects Guest A with MinKeyEpoch=8 (never reusing <=7).
+	_ = hostWS.Close()
+	failoverRoute, err := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](readUntilType(t, guestAWS, protocol.MsgVoiceRouteUpdate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failoverRoute.KeyCoordinator != guestARoom.PeerID || failoverRoute.MinKeyEpoch != 8 {
+		t.Fatalf("failover route after Host disconnect = %+v, want coord=%d min_key_epoch=8", failoverRoute, guestARoom.PeerID)
+	}
+}

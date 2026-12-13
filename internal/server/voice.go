@@ -61,6 +61,7 @@ type VoiceChannelState struct {
 	HostReady      bool
 	ForceVPS       bool
 	KeyCoordinator uint64
+	MinKeyEpoch    uint16
 
 	SurvivalTokens map[uint64]voiceSurvivalToken
 	SurviveUntil   time.Time
@@ -134,6 +135,21 @@ func (ch *VoiceChannelState) issueSurvivalTokenLocked(peerID uint64, now time.Ti
 	return tok, nil
 }
 
+func nextNonZeroVoiceEpoch(ep uint16) uint16 {
+	ep++
+	if ep == 0 {
+		return 1
+	}
+	return ep
+}
+
+func voiceEpochAhead(candidate, current uint16) bool {
+	if candidate == 0 || candidate == current {
+		return false
+	}
+	return uint16(candidate-current) < 0x8000
+}
+
 func (ch *VoiceChannelState) electKeyCoordinatorLocked() uint64 {
 	if len(ch.Members) == 0 {
 		return 0
@@ -143,6 +159,13 @@ func (ch *VoiceChannelState) electKeyCoordinatorLocked() uint64 {
 			if entry.Member.IsHost {
 				return entry.Member.PeerID
 			}
+		}
+	}
+	// Keep the incumbent KeyCoordinator sticky while still in the channel to avoid
+	// unnecessary coordinator churn when a newly joining peer has a lower random PeerID.
+	if ch.KeyCoordinator != 0 {
+		if _, ok := ch.Members[ch.KeyCoordinator]; ok {
+			return ch.KeyCoordinator
 		}
 	}
 	var lowest uint64
@@ -179,7 +202,19 @@ func (ch *VoiceChannelState) recomputeRouteLocked() {
 			ch.Reason = protocol.VoiceReasonHostDegraded
 		}
 	}
-	ch.KeyCoordinator = ch.electKeyCoordinatorLocked()
+	prevCoord := ch.KeyCoordinator
+	nextCoord := ch.electKeyCoordinatorLocked()
+	ch.KeyCoordinator = nextCoord
+	if nextCoord != 0 {
+		if ch.MinKeyEpoch == 0 {
+			ch.MinKeyEpoch = 1
+		} else if nextCoord != prevCoord {
+			// Advance MinKeyEpoch whenever key coordination transfers to another peer
+			// (e.g., Host joining after Guests, or failover after coordinator departs)
+			// so the new coordinator never collides on an epoch already installed by members.
+			ch.MinKeyEpoch = nextNonZeroVoiceEpoch(ch.MinKeyEpoch)
+		}
+	}
 }
 
 func (ch *VoiceChannelState) routeSnapshotLocked(relayAddr string) protocol.VoiceRouteUpdate {
@@ -192,6 +227,7 @@ func (ch *VoiceChannelState) routeSnapshotLocked(relayAddr string) protocol.Voic
 		VPSRelayAddr:   relayAddr,
 		VPSChannelID:   ch.VPSChannelID,
 		KeyCoordinator: ch.KeyCoordinator,
+		MinKeyEpoch:    ch.MinKeyEpoch,
 		HostOnline:     ch.HostOnline,
 		ForceVPS:       ch.ForceVPS,
 	}
@@ -795,6 +831,12 @@ func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
 				roster = []protocol.VoiceMember{}
 			} else {
 				ch.recomputeRouteLocked()
+				if len(ch.Members) > 0 && ch.KeyCoordinator != 0 && ch.KeyCoordinator == prevRoute.KeyCoordinator {
+					// Incumbent KeyCoordinator rotates forward by +1 on any member departure
+					// (even when now alone and sending no MsgVoiceKeyDistribute); keep MinKeyEpoch
+					// in lockstep so a subsequent coordinator handoff cannot reuse that epoch.
+					ch.MinKeyEpoch = nextNonZeroVoiceEpoch(ch.MinKeyEpoch)
+				}
 				route = ch.routeSnapshotLocked(relayAddr)
 				routeChanged = route != prevRoute
 				roster = ch.rosterSnapshotLocked()
@@ -909,18 +951,21 @@ func (s *Server) onVoiceKeyDistribute(client *wsClient, env protocol.Envelope) {
 		fromPubKey   string
 		notCoord     bool
 	)
-	s.voice.mu.RLock()
+	s.voice.mu.Lock()
 	if ch, ok := s.voice.channels[channelID]; ok {
 		if ch.KeyCoordinator != peerID {
 			notCoord = true
 		} else if sender, okSender := ch.Members[peerID]; okSender {
 			fromPubKey = sender.Member.VoicePubKey
+			if req.Epoch != 0 && (ch.MinKeyEpoch == 0 || voiceEpochAhead(req.Epoch, ch.MinKeyEpoch)) {
+				ch.MinKeyEpoch = req.Epoch
+			}
 			if target, okTarget := ch.Members[req.TargetPeerID]; okTarget {
 				targetClient = target.Client
 			}
 		}
 	}
-	s.voice.mu.RUnlock()
+	s.voice.mu.Unlock()
 
 	if notCoord {
 		client.sendError(errorCodeFor(ErrUnauthorized), "only the key coordinator may distribute voice keys")
