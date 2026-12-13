@@ -132,3 +132,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "dist\LANParty-Setup-windows-amd64.exe")) { throw "Setup installer missing" }
           if (-not (Test-Path "dist\lanparty-gui-windows-amd64.zip")) { throw "Portable GUI zip missing" }
+
+  build-android:
+    name: Build Android APK (arm64 & amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build Android AAR and signed APK
+        run: |
+          VERSION="v0.0.0-ci" \
+          COMMIT="${GITHUB_SHA:0:7}" \
+          OUT_DIR="dist" \
+          ./deploy/android/build-android.sh
+          test -f dist/LANParty-android.apk
+

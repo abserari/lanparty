@@ -36,6 +36,7 @@ type SignalingState struct {
 type Agent struct {
 	cfg                     Config
 	customTUN               tun.Device
+	tunFactory              func(cfg tunnel.EngineConfig) (tun.Device, error)
 	staleTimeout            time.Duration
 	reconnectInitial        time.Duration
 	reconnectMax            time.Duration
@@ -57,6 +58,14 @@ type Option func(*Agent)
 func WithCustomTUN(dev tun.Device) Option {
 	return func(a *Agent) {
 		a.customTUN = dev
+	}
+}
+
+// WithTUNFactory injects a dynamic TUN factory called right after JoinRoom assigns
+// VirtualIP, SubnetCIDR, and MTU (used by Android VpnService.Builder.establish).
+func WithTUNFactory(fn func(cfg tunnel.EngineConfig) (tun.Device, error)) Option {
+	return func(a *Agent) {
+		a.tunFactory = fn
 	}
 }
 
@@ -465,15 +474,30 @@ func (a *Agent) Run(ctx context.Context) error {
 		mtu = DefaultMTU
 	}
 
-	engine := tunnel.NewWireGuardEngine(bind, a.customTUN)
-	if err := engine.Start(ctx, tunnel.EngineConfig{
+	engineCfg := tunnel.EngineConfig{
 		AdapterName:   a.cfg.AdapterName,
 		PrivateKeyHex: keys.PrivateHex(),
 		VirtualIP:     joined.AssignedIP,
 		SubnetCIDR:    joined.SubnetCIDR,
 		MTU:           mtu,
 		IsHost:        joined.Role == protocol.RoleHost,
-	}); err != nil {
+	}
+	engineTUN := a.customTUN
+	factoryOwnedTUN := false
+	if engineTUN == nil && a.tunFactory != nil {
+		var factoryErr error
+		engineTUN, factoryErr = a.tunFactory(engineCfg)
+		if factoryErr != nil {
+			return fmt.Errorf("create tunnel device: %w", factoryErr)
+		}
+		factoryOwnedTUN = true
+	}
+
+	engine := tunnel.NewWireGuardEngine(bind, engineTUN)
+	if err := engine.Start(ctx, engineCfg); err != nil {
+		if factoryOwnedTUN && engineTUN != nil {
+			_ = engineTUN.Close()
+		}
 		return err
 	}
 	defer func() {
