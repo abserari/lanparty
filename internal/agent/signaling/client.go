@@ -42,6 +42,31 @@ type EventHandlers struct {
 	OnRoomRoster func(evt protocol.RoomRosterEvent)
 	OnPunchStart func(evt protocol.PunchStartEvent)
 	OnError      func(evt protocol.ErrorPayload)
+
+	// On-demand Guest<->Guest shortcut callbacks.
+	OnShortcutSync     func(evt protocol.ShortcutSyncEvent)
+	OnShortcutTeardown func(evt protocol.ShortcutTeardown)
+
+	// Direct 1-to-1 file transfer callbacks.
+	OnTransferOffer  func(evt protocol.TransferOffer)
+	OnTransferAccept func(evt protocol.TransferAccept)
+	OnTransferReject func(evt protocol.TransferReject)
+	OnTransferReady  func(evt protocol.TransferReady)
+	OnTransferCancel func(evt protocol.TransferCancel)
+	OnTransferDone   func(evt protocol.TransferDone)
+
+	// Room shared shelf callbacks.
+	OnShelfSync        func(evt protocol.ShelfSyncEvent)
+	OnShelfPullRequest func(evt protocol.ShelfPullRequest)
+	OnShelfPullGrant   func(evt protocol.ShelfPullGrant)
+	OnShelfPullDeny    func(evt protocol.ShelfPullDeny)
+
+	// Voice channel and dual-SFU routing callbacks.
+	OnVoiceJoined        func(evt protocol.VoiceJoinedResponse)
+	OnVoiceRoster        func(evt protocol.VoiceRosterEvent)
+	OnVoiceRouteUpdate   func(evt protocol.VoiceRouteUpdate)
+	OnVoiceKeyDistribute func(evt protocol.VoiceKeyDistribute)
+	OnVoiceChannelList   func(channels []protocol.VoiceChannelSummary)
 }
 
 // Client manages the WebSocket signaling session between an Agent and the public server.
@@ -180,6 +205,22 @@ func (c *Client) ListRooms(ctx context.Context, groupSecret string) ([]protocol.
 		return nil, err
 	}
 	return awaitReply[[]protocol.RoomSummary](ctx, c, protocol.MsgRoomList, "list_rooms")
+}
+
+// ListVoiceChannels fetches available lobby and room voice channels.
+func (c *Client) ListVoiceChannels(ctx context.Context, groupSecret string) ([]protocol.VoiceChannelSummary, error) {
+	if err := c.send(protocol.MsgListVoiceChannels, protocol.ListVoiceChannelsRequest{GroupSecret: groupSecret}); err != nil {
+		return nil, err
+	}
+	return awaitReply[[]protocol.VoiceChannelSummary](ctx, c, protocol.MsgVoiceChannelList, "list_voice_channels")
+}
+
+// JoinVoice joins (or creates) a voice channel without requiring a TUN adapter or game room.
+func (c *Client) JoinVoice(ctx context.Context, req protocol.VoiceJoinRequest) (protocol.VoiceJoinedResponse, error) {
+	if err := c.send(protocol.MsgVoiceJoin, req); err != nil {
+		return protocol.VoiceJoinedResponse{}, err
+	}
+	return awaitReply[protocol.VoiceJoinedResponse](ctx, c, protocol.MsgVoiceJoined, "voice_join")
 }
 
 // awaitReply reads signaling frames until the expected reply type or an error frame arrives.
@@ -327,8 +368,115 @@ func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
 					h.OnError(evt)
 				}
 			}
+		case protocol.MsgShortcutSync:
+			if h.OnShortcutSync != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.ShortcutSyncEvent](env); err == nil {
+					h.OnShortcutSync(evt)
+				}
+			}
+		case protocol.MsgShortcutTeardown:
+			if h.OnShortcutTeardown != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.ShortcutTeardown](env); err == nil {
+					h.OnShortcutTeardown(evt)
+				}
+			}
+		case protocol.MsgTransferOffer:
+			if h.OnTransferOffer != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.TransferOffer](env); err == nil {
+					h.OnTransferOffer(evt)
+				}
+			}
+		case protocol.MsgTransferAccept:
+			if h.OnTransferAccept != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.TransferAccept](env); err == nil {
+					h.OnTransferAccept(evt)
+				}
+			}
+		case protocol.MsgTransferReject:
+			if h.OnTransferReject != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.TransferReject](env); err == nil {
+					h.OnTransferReject(evt)
+				}
+			}
+		case protocol.MsgTransferReady:
+			if h.OnTransferReady != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.TransferReady](env); err == nil {
+					h.OnTransferReady(evt)
+				}
+			}
+		case protocol.MsgTransferCancel:
+			if h.OnTransferCancel != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.TransferCancel](env); err == nil {
+					h.OnTransferCancel(evt)
+				}
+			}
+		case protocol.MsgTransferDone:
+			if h.OnTransferDone != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.TransferDone](env); err == nil {
+					h.OnTransferDone(evt)
+				}
+			}
+		case protocol.MsgShelfSync:
+			if h.OnShelfSync != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.ShelfSyncEvent](env); err == nil {
+					h.OnShelfSync(evt)
+				}
+			}
+		case protocol.MsgShelfPullRequest:
+			if h.OnShelfPullRequest != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.ShelfPullRequest](env); err == nil {
+					h.OnShelfPullRequest(evt)
+				}
+			}
+		case protocol.MsgShelfPullGrant:
+			if h.OnShelfPullGrant != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.ShelfPullGrant](env); err == nil {
+					h.OnShelfPullGrant(evt)
+				}
+			}
+		case protocol.MsgShelfPullDeny:
+			if h.OnShelfPullDeny != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.ShelfPullDeny](env); err == nil {
+					h.OnShelfPullDeny(evt)
+				}
+			}
+		case protocol.MsgVoiceJoined:
+			if h.OnVoiceJoined != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](env); err == nil {
+					h.OnVoiceJoined(evt)
+				}
+			}
+		case protocol.MsgVoiceRoster:
+			if h.OnVoiceRoster != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](env); err == nil {
+					h.OnVoiceRoster(evt)
+				}
+			}
+		case protocol.MsgVoiceRouteUpdate:
+			if h.OnVoiceRouteUpdate != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](env); err == nil {
+					h.OnVoiceRouteUpdate(evt)
+				}
+			}
+		case protocol.MsgVoiceKeyDistribute:
+			if h.OnVoiceKeyDistribute != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.VoiceKeyDistribute](env); err == nil {
+					h.OnVoiceKeyDistribute(evt)
+				}
+			}
+		case protocol.MsgVoiceChannelList:
+			if h.OnVoiceChannelList != nil {
+				if list, err := protocol.UnmarshalPayload[[]protocol.VoiceChannelSummary](env); err == nil {
+					h.OnVoiceChannelList(list)
+				}
+			}
 		}
 	}
+}
+
+// Send transmits an arbitrary typed signaling message over the active WebSocket.
+func (c *Client) Send(msgType protocol.MessageType, payload any) error {
+	return c.send(msgType, payload)
 }
 
 // LeaveRoom notifies the server of an intentional room departure.

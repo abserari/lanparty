@@ -33,6 +33,41 @@ const (
 	MsgError           MessageType = "error"
 	MsgPing            MessageType = "ping"
 	MsgPong            MessageType = "pong"
+
+	// On-demand Guest<->Guest P2P shortcut signaling.
+	MsgShortcutRequest  MessageType = "shortcut_request"
+	MsgShortcutSync     MessageType = "shortcut_sync"
+	MsgShortcutTeardown MessageType = "shortcut_teardown"
+
+	// Direct 1-to-1 file/directory transfer signaling.
+	MsgTransferOffer  MessageType = "transfer_offer"
+	MsgTransferAccept MessageType = "transfer_accept"
+	MsgTransferReject MessageType = "transfer_reject"
+	MsgTransferReady  MessageType = "transfer_ready"
+	MsgTransferCancel MessageType = "transfer_cancel"
+	MsgTransferDone   MessageType = "transfer_done"
+
+	// Room shared shelf signaling.
+	MsgShelfPublish     MessageType = "shelf_publish"
+	MsgShelfUnpublish   MessageType = "shelf_unpublish"
+	MsgShelfSync        MessageType = "shelf_sync"
+	MsgShelfSetPolicy   MessageType = "shelf_set_policy"
+	MsgShelfPullRequest MessageType = "shelf_pull_request"
+	MsgShelfPullGrant   MessageType = "shelf_pull_grant"
+	MsgShelfPullDeny    MessageType = "shelf_pull_deny"
+
+	// Voice channel (lobby + in-room) and dual-mode SFU failover signaling.
+	MsgListVoiceChannels  MessageType = "list_voice_channels"
+	MsgVoiceChannelList   MessageType = "voice_channel_list"
+	MsgVoiceJoin          MessageType = "voice_join"
+	MsgVoiceJoined        MessageType = "voice_joined"
+	MsgVoiceLeave         MessageType = "voice_leave"
+	MsgVoiceStateUpdate   MessageType = "voice_state_update"
+	MsgVoiceRoster        MessageType = "voice_roster"
+	MsgVoiceRouteUpdate   MessageType = "voice_route_update"
+	MsgVoiceKeyDistribute MessageType = "voice_key_distribute"
+	MsgVoiceSetPolicy     MessageType = "voice_set_policy"
+	MsgVoiceHostStatus    MessageType = "voice_host_status"
 )
 
 // Envelope is the top-level JSON frame exchanged over the signaling WebSocket.
@@ -239,4 +274,286 @@ type RoomSummary struct {
 type ErrorPayload struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+// --- On-demand Guest<->Guest Shortcut Signaling ---
+
+// ShortcutRequest asks the server to coordinate an on-demand direct P2P shortcut
+// between the caller and TargetPeerID inside the same room.
+type ShortcutRequest struct {
+	TargetPeerID uint64 `json:"target_peer_id"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// ShortcutSyncEvent delivers a peer's WireGuard identity and endpoints for an on-demand /32 shortcut.
+type ShortcutSyncEvent struct {
+	RoomCode string   `json:"room_code"`
+	Peer     PeerInfo `json:"peer"`
+}
+
+// ShortcutTeardown notifies the peer that an on-demand shortcut is being released.
+type ShortcutTeardown struct {
+	TargetPeerID uint64 `json:"target_peer_id"`
+	FromPeerID   uint64 `json:"from_peer_id,omitempty"`
+}
+
+// --- Direct 1-to-1 File / Directory Transfer Signaling ---
+
+// TransferOffer initiates a direct 1-to-1 file or directory transfer offer to TargetPeerID.
+type TransferOffer struct {
+	TransferID string `json:"transfer_id"`
+	FromPeerID uint64 `json:"from_peer_id,omitempty"`
+	FromName   string `json:"from_name,omitempty"`
+	TargetID   uint64 `json:"target_peer_id"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"` // "file" | "directory"
+	TotalBytes int64  `json:"total_bytes"`
+	FileCount  int    `json:"file_count"`
+	RootHash   string `json:"root_hash,omitempty"`
+}
+
+// TransferAccept accepts a pending TransferOffer.
+type TransferAccept struct {
+	TransferID string `json:"transfer_id"`
+	FromPeerID uint64 `json:"from_peer_id,omitempty"`
+	TargetID   uint64 `json:"target_peer_id"`
+}
+
+// TransferReject rejects a pending TransferOffer.
+type TransferReject struct {
+	TransferID string `json:"transfer_id"`
+	FromPeerID uint64 `json:"from_peer_id,omitempty"`
+	TargetID   uint64 `json:"target_peer_id"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// TransferReady provides the virtual-IP endpoint and one-time token for pulling an accepted transfer.
+type TransferReady struct {
+	TransferID    string `json:"transfer_id"`
+	FromPeerID    uint64 `json:"from_peer_id,omitempty"`
+	TargetID      uint64 `json:"target_peer_id"`
+	VirtualIP     string `json:"virtual_ip"`
+	Port          uint16 `json:"port"`
+	TransferToken string `json:"transfer_token"`
+}
+
+// TransferCancel aborts an in-flight transfer on either side.
+type TransferCancel struct {
+	TransferID string `json:"transfer_id"`
+	FromPeerID uint64 `json:"from_peer_id,omitempty"`
+	TargetID   uint64 `json:"target_peer_id"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// TransferDone notifies the sender that the receiver has completed (or failed) a transfer,
+// allowing the sender to mark its transfer row completed and immediately revoke the grant token.
+type TransferDone struct {
+	TransferID       string `json:"transfer_id"`
+	FromPeerID       uint64 `json:"from_peer_id,omitempty"`
+	TargetID         uint64 `json:"target_peer_id"`
+	TransferredBytes int64  `json:"transferred_bytes"`
+	SkippedBytes     int64  `json:"skipped_bytes,omitempty"`
+	OK               bool   `json:"ok"`
+	Error            string `json:"error,omitempty"`
+}
+
+// --- Room Shared Shelf Signaling ---
+
+// ShelfItem describes a file or game folder published on a room's shared shelf.
+// No file bytes are uploaded to the server; peers pull directly from OwnerIP.
+type ShelfItem struct {
+	ShareID     string `json:"share_id"`
+	OwnerPeerID uint64 `json:"owner_peer_id"`
+	OwnerName   string `json:"owner_name"`
+	OwnerIP     string `json:"owner_virtual_ip"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`               // "file" | "directory"
+	Category    string `json:"category,omitempty"` // "game" | "modpack" | "save" | "other"
+	Note        string `json:"note,omitempty"`
+	TotalBytes  int64  `json:"total_bytes"`
+	FileCount   int    `json:"file_count"`
+	RootHash    string `json:"root_hash"`
+	RequireAck  bool   `json:"require_ack,omitempty"`
+	OwnerOnline bool   `json:"owner_online"`
+	PublishedAt int64  `json:"published_at_ms"`
+}
+
+// ShelfPublishRequest publishes or updates a ShelfItem owned by the caller.
+type ShelfPublishRequest struct {
+	Item ShelfItem `json:"item"`
+}
+
+// ShelfUnpublishRequest removes a ShelfItem owned by the caller (or any item if called by the host).
+type ShelfUnpublishRequest struct {
+	ShareID string `json:"share_id"`
+}
+
+// ShelfSetPolicyRequest lets the room host toggle whether only the host can publish to the shelf.
+type ShelfSetPolicyRequest struct {
+	HostOnly bool `json:"host_only"`
+}
+
+// ShelfSyncEvent broadcasts the current room shared shelf list to all members.
+type ShelfSyncEvent struct {
+	RoomCode string      `json:"room_code"`
+	HostOnly bool        `json:"host_only,omitempty"`
+	Items    []ShelfItem `json:"items"`
+}
+
+// ShelfPullRequest requests permission and a one-time token to download a shelf item from its owner.
+type ShelfPullRequest struct {
+	PullID      string `json:"pull_id"`
+	ShareID     string `json:"share_id"`
+	OwnerPeerID uint64 `json:"owner_peer_id"`
+	FromPeerID  uint64 `json:"from_peer_id,omitempty"`
+	FromName    string `json:"from_name,omitempty"`
+}
+
+// ShelfPullGrant grants a pull request and returns the owner's virtual-IP transfer endpoint and token.
+type ShelfPullGrant struct {
+	PullID        string `json:"pull_id"`
+	ShareID       string `json:"share_id"`
+	OwnerPeerID   uint64 `json:"owner_peer_id,omitempty"`
+	TargetPeerID  uint64 `json:"target_peer_id"`
+	VirtualIP     string `json:"virtual_ip"`
+	Port          uint16 `json:"port"`
+	TransferToken string `json:"transfer_token"`
+}
+
+// ShelfPullDeny rejects a shelf pull request.
+type ShelfPullDeny struct {
+	PullID       string `json:"pull_id"`
+	ShareID      string `json:"share_id"`
+	TargetPeerID uint64 `json:"target_peer_id"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// --- Voice Channel (Lobby + In-Room) & Dual-Mode SFU Signaling ---
+
+// VoiceHubMode specifies whether voice packets are routed through the room Host SFU or the VPS SFU.
+type VoiceHubMode string
+
+const (
+	VoiceHubHost VoiceHubMode = "host"
+	VoiceHubVPS  VoiceHubMode = "vps"
+)
+
+// VoiceRouteReason explains why a channel is currently on Host SFU or VPS SFU.
+const (
+	VoiceReasonLobbyChannel = "lobby_channel"
+	VoiceReasonHostDirect   = "host_direct"
+	VoiceReasonHostOffline  = "host_offline"
+	VoiceReasonHostDegraded = "host_degraded"
+	VoiceReasonForcedVPS    = "forced_vps"
+)
+
+// VoiceChannelSummary represents a voice channel shown in the lobby (including pre-game voice rooms).
+type VoiceChannelSummary struct {
+	ChannelID   string       `json:"channel_id"`
+	Title       string       `json:"title"`
+	IsLobby     bool         `json:"is_lobby"`
+	IsPermanent bool         `json:"is_permanent,omitempty"`
+	HasPassword bool         `json:"has_password,omitempty"`
+	RoomCode    string       `json:"room_code,omitempty"`
+	ActiveHub   VoiceHubMode `json:"active_hub"`
+	MemberCount int          `json:"member_count"`
+	MaxMembers  int          `json:"max_members"`
+	Members     []string     `json:"members,omitempty"`
+}
+
+// ListVoiceChannelsRequest asks the server for available lobby & room voice channels.
+type ListVoiceChannelsRequest struct {
+	GroupSecret string `json:"group_secret,omitempty"`
+}
+
+// VoiceJoinRequest joins (or creates, for custom lobby channels) a voice channel without requiring a TUN.
+type VoiceJoinRequest struct {
+	ChannelID     string `json:"channel_id"`
+	Title         string `json:"title,omitempty"`
+	GroupSecret   string `json:"group_secret,omitempty"`
+	SurvivalToken string `json:"survival_token,omitempty"`
+	PlayerName    string `json:"player_name,omitempty"`
+	VoicePubKey   string `json:"voice_pubkey"`
+	Muted         bool   `json:"muted,omitempty"`
+	Deafened      bool   `json:"deafened,omitempty"`
+}
+
+// VoiceMember describes one participant currently connected to a voice channel.
+type VoiceMember struct {
+	PeerID      uint64 `json:"peer_id"`
+	PlayerName  string `json:"player_name"`
+	VoicePubKey string `json:"voice_pubkey"`
+	VirtualIP   string `json:"virtual_ip,omitempty"`
+	Muted       bool   `json:"muted"`
+	Deafened    bool   `json:"deafened"`
+	IsHost      bool   `json:"is_host,omitempty"`
+}
+
+// VoiceRouteUpdate instructs all members in a voice channel which SFU hub is active and why.
+type VoiceRouteUpdate struct {
+	ChannelID      string       `json:"channel_id"`
+	ActiveHub      VoiceHubMode `json:"active_hub"`
+	Reason         string       `json:"reason"`
+	HostVoiceIP    string       `json:"host_voice_ip,omitempty"`
+	HostVoicePort  uint16       `json:"host_voice_port,omitempty"`
+	VPSRelayAddr   string       `json:"vps_relay_addr,omitempty"`
+	VPSChannelID   uint64       `json:"vps_channel_id"`
+	KeyCoordinator uint64       `json:"key_coordinator_peer_id"`
+	HostOnline     bool         `json:"host_online"`
+	ForceVPS       bool         `json:"force_vps,omitempty"`
+}
+
+// VoiceJoinedResponse confirms entry into a voice channel and provides relay credentials, roster, and route.
+type VoiceJoinedResponse struct {
+	ChannelID     string           `json:"channel_id"`
+	Title         string           `json:"title"`
+	PeerID        uint64           `json:"peer_id"`
+	RelayToken    uint64           `json:"relay_token"`
+	SurvivalToken string           `json:"survival_token,omitempty"`
+	Route         VoiceRouteUpdate `json:"route"`
+	Members       []VoiceMember    `json:"members"`
+}
+
+// VoiceLeaveRequest leaves the current voice channel (without closing a game room).
+type VoiceLeaveRequest struct {
+	ChannelID string `json:"channel_id,omitempty"`
+}
+
+// VoiceStateUpdate updates the caller's mute/deafen state.
+type VoiceStateUpdate struct {
+	ChannelID string `json:"channel_id,omitempty"`
+	Muted     bool   `json:"muted"`
+	Deafened  bool   `json:"deafened"`
+}
+
+// VoiceRosterEvent broadcasts the live member list of a voice channel.
+type VoiceRosterEvent struct {
+	ChannelID string        `json:"channel_id"`
+	Members   []VoiceMember `json:"members"`
+}
+
+// VoiceKeyDistribute relays an X25519+ChaCha20-Poly1305 sealed room voice key from the coordinator to a peer.
+type VoiceKeyDistribute struct {
+	ChannelID    string `json:"channel_id"`
+	TargetPeerID uint64 `json:"target_peer_id"`
+	FromPeerID   uint64 `json:"from_peer_id,omitempty"`
+	FromPubKey   string `json:"from_pubkey,omitempty"`
+	Epoch        uint16 `json:"epoch"`
+	NonceBase64  string `json:"nonce_b64"`
+	SealedKeyB64 string `json:"sealed_key_b64"`
+}
+
+// VoiceSetPolicyRequest toggles forced VPS voice SFU mode (host/admin or auto preference).
+type VoiceSetPolicyRequest struct {
+	ChannelID string `json:"channel_id,omitempty"`
+	ForceVPS  bool   `json:"force_vps"`
+}
+
+// VoiceHostStatusReport is sent by a room host to advertise its local Host SFU port and health,
+// or by a guest reporting host SFU degradation so the server can coordinate failover.
+type VoiceHostStatusReport struct {
+	ChannelID     string `json:"channel_id,omitempty"`
+	HostVoicePort uint16 `json:"host_voice_port,omitempty"`
+	Ready         bool   `json:"ready"`
+	Degraded      bool   `json:"degraded,omitempty"`
 }

@@ -125,6 +125,7 @@ type peerEntry struct {
 	punchCancel    context.CancelFunc
 	punchSeq       uint64
 	symmetricPunch atomic.Bool
+	noRelay        atomic.Bool
 
 	txBytes         atomic.Uint64
 	rxBytes         atomic.Uint64
@@ -154,6 +155,7 @@ type MagicBind struct {
 	disablePunch bool
 	staleTimeout time.Duration
 	onPathChange func(PathChangeEvent)
+	voiceHandler PacketHandler
 
 	// Symmetric NAT traversal tuning parameters (zero values use production defaults).
 	birthdayOpenerSockets int
@@ -679,7 +681,9 @@ func (b *MagicBind) SetRelay(relayAddr *net.UDPAddr, sessionToken uint64) error 
 	b.relayAddr = relayAddr
 	b.sessionToken = sessionToken
 	for _, pe := range b.peers {
-		pe.state.SetRelayFallback(relayAddr, now)
+		if !pe.noRelay.Load() {
+			pe.state.SetRelayFallback(relayAddr, now)
+		}
 	}
 	b.mu.Unlock()
 
@@ -702,7 +706,7 @@ func (b *MagicBind) RegisterPeer(peerID uint64, wgPubKey string, candidates []st
 		}
 		b.peers[peerID] = pe
 	}
-	if b.relayAddr != nil {
+	if b.relayAddr != nil && !pe.noRelay.Load() {
 		pe.state.SetRelayFallback(b.relayAddr, now)
 	}
 	if len(parsed) > 0 {
@@ -719,6 +723,58 @@ func (b *MagicBind) RegisterPeer(peerID uint64, wgPubKey string, candidates []st
 		b.syncPeerAddrIndexLocked(peerID, pe.candidates)
 	}
 	b.mu.Unlock()
+}
+
+// SetPeerNoRelay prevents MagicBind from falling back to VPS Relay for peerID.
+// Used by on-demand Guest<->Guest shortcuts so bulk traffic never leaks onto VPS Relay.
+func (b *MagicBind) SetPeerNoRelay(peerID uint64, noRelay bool) {
+	b.mu.Lock()
+	pe, ok := b.peers[peerID]
+	if ok {
+		pe.noRelay.Store(noRelay)
+		if noRelay {
+			pe.state.ClearRelayFallback(time.Now())
+		} else if b.relayAddr != nil {
+			pe.state.SetRelayFallback(b.relayAddr, time.Now())
+		}
+	}
+	b.mu.Unlock()
+}
+
+// SetVoiceHandler registers a callback to receive PacketVoiceData, PacketVoicePing, and PacketVoicePong
+// arriving on the shared dual-stack UDP socket.
+func (b *MagicBind) SetVoiceHandler(fn PacketHandler) {
+	b.mu.Lock()
+	b.voiceHandler = fn
+	b.mu.Unlock()
+}
+
+// RelayUDPAddr returns the currently configured VPS relay UDP address.
+func (b *MagicBind) RelayUDPAddr() *net.UDPAddr {
+	b.mu.RLock()
+	addr := cloneUDPAddr(b.relayAddr)
+	b.mu.RUnlock()
+	return addr
+}
+
+// SessionToken returns the currently configured relay session token.
+func (b *MagicBind) SessionToken() uint64 {
+	b.mu.RLock()
+	tok := b.sessionToken
+	b.mu.RUnlock()
+	return tok
+}
+
+// SendRawToRelay transmits a pre-encoded custom frame (e.g. FrameVoiceData or FrameVoicePing)
+// directly to the active VPS relay address over the shared DualStackMux.
+func (b *MagicBind) SendRawToRelay(frame []byte) error {
+	b.mu.RLock()
+	relayAddr := b.relayAddr
+	b.mu.RUnlock()
+	if relayAddr == nil {
+		return errors.New("relay not configured")
+	}
+	return b.mux.SendTo(relayAddr, frame)
 }
 
 // RemovePeer cleans up path tracking, dedicated sockets, and address mappings for a disconnected peer.
@@ -1030,6 +1086,14 @@ func (b *MagicBind) handlePacket(kind protocol.PacketKind, src *net.UDPAddr, pay
 
 	case protocol.PacketRelayData:
 		b.handleRelayedWireGuard(payload)
+
+	case protocol.PacketVoiceData, protocol.PacketVoicePing, protocol.PacketVoicePong:
+		b.mu.RLock()
+		vh := b.voiceHandler
+		b.mu.RUnlock()
+		if vh != nil {
+			vh(kind, src, payload)
+		}
 	}
 }
 
@@ -1339,10 +1403,22 @@ func (b *MagicBind) probeAllPeers() {
 }
 
 func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
-	if pe == nil || active == nil {
+	if pe == nil {
 		return
 	}
-	if PathKind(pe.lastNotified.Load()) == active.Kind {
+	newKind := PathUnknown
+	var (
+		addrStr string
+		rtt     time.Duration
+	)
+	if active != nil {
+		newKind = active.Kind
+		if active.Addr != nil {
+			addrStr = active.Addr.String()
+		}
+		rtt = active.RTT
+	}
+	if PathKind(pe.lastNotified.Load()) == newKind {
 		return
 	}
 	var (
@@ -1351,12 +1427,12 @@ func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
 	)
 	b.mu.Lock()
 	oldKind := PathKind(pe.lastNotified.Load())
-	if oldKind == active.Kind {
+	if oldKind == newKind {
 		b.mu.Unlock()
 		return
 	}
-	pe.lastNotified.Store(uint32(active.Kind))
-	if oldKind == PathIPv4Direct && active.Kind != PathIPv4Direct && pe.directConn != nil {
+	pe.lastNotified.Store(uint32(newKind))
+	if oldKind == PathIPv4Direct && newKind != PathIPv4Direct && pe.directConn != nil {
 		oldConn = pe.directConn
 		oldCancel = pe.directCancel
 		pe.directConn = nil
@@ -1374,16 +1450,12 @@ func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
 	}
 
 	if cb != nil {
-		addrStr := ""
-		if active.Addr != nil {
-			addrStr = active.Addr.String()
-		}
 		cb(PathChangeEvent{
 			PeerID:  pe.peerID,
 			OldKind: oldKind,
-			NewKind: active.Kind,
+			NewKind: newKind,
 			Addr:    addrStr,
-			RTT:     active.RTT,
+			RTT:     rtt,
 		})
 	}
 }
@@ -1516,6 +1588,10 @@ func (b *MagicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 				}
 			}
 		}
+	}
+
+	if pe != nil && pe.noRelay.Load() {
+		return errors.New("direct path unavailable and relay disabled for peer")
 	}
 
 	if relayAddr == nil || token == 0 {

@@ -16,6 +16,8 @@
 - **4-over-6 优先 + 代理 TUN 绕过 + 对称 NAT 穿透**：内网统一 IPv4 `10.10.0.0/24`，外层 Happy Eyeballs 自动择优：`LAN 直连 > IPv6 直连 > 公网 IPv4 / 对称打洞（端口预测 / 生日悖论 / 双端反对角预打洞） > VPS 加密中继`。内置 Windows 代理 TUN（如 Clash / Mihomo）与 Fake-IP DNS 自动绕过，严格优选物理网卡非废弃公网 IPv6，并支持 RFC 5389 STUN 兜底 NAT 分类。
 - **局域网游戏原生适配**：自动捕获并加密单播透传广播/组播发现包（如文明 6 `255.255.255.255`、Minecraft `224.0.2.60`），内置 6 款游戏一键预设；Windows 静默配置虚拟网卡零黑窗弹窗。
 - **一体化联机大厅与一键口令**：启动连接信令自动完成双栈网络体检与大厅加载（进房才建立虚拟网卡连接），支持随时断开/切换信令节点；房主复制 `LP1-...` 房间口令，朋友粘贴即可免填服务器与密码一键入房；内置可折叠事件流（含代理绕过、候选端点与打洞策略）与隧道内加密测速。
+- **开黑语音频道（大厅免提权开麦 + 房主掉线不断麦）**：未进游戏即可在大厅语音频道免 TUN / 免提权直接开麦；房内默认走房主网络（Host SFU，零 VPS 流量），房主离线或弱网时 `< 1.5s` 自动容灾切至 VPS 语音中转不断麦；状态栏显式提示 🟢 房主网络 / 🟡 经中继 / 🟠 VPS 中转，全程 `roomcrypto` 端到端加密，并内置降噪/回声消除/AGC、每人独立调音（0%~200%）、全局 PTT 与本地试麦。
+- **房间游戏/文件互传（点对点 + 共享架 + 按需直连）**：同时支持 1v1 点对点发送与房间共享架（全房按需拉取，文件零上传至 VPS）；内置 `LPB1` 小文件流式打包、大文件分块断点续传与 Mod 增量同步；非房主大文件互传自动协商按需临时 `/32` 直连（严格禁止回落 VPS 中继），叠加「游戏保护」路径感知限速与 `InterceptTUN` P0 语音绝对优先调度，传游戏不卡麦不卡顿。
 - **端到端加密 & 三端零残留**：WireGuard 端到端加密（中继无法解密流量）；支持 Windows（Wintun）、macOS（内置 `utun`）与 Linux（`/dev/net/tun`），退出自动清理网卡与临时路由。
 
 ---
@@ -48,7 +50,7 @@ git clone https://github.com/ljyloi/lanparty.git && cd lanparty
 LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up -d --build
 ```
 
-> 暂没有域名也可直接用纯 IP + Caddy 短期 IP 证书快速起步，裸机 Linux 部署、`/api/stats` 监控接口、限流参数及 CLI 完整参数速查见 [使用手册 · VPS 部署](docs/user-guide.md#5-自托管-vps-部署指南)。
+> 暂没有域名也可直接用纯 IP + Caddy 短期 IP 证书快速起步，裸机 Linux 部署、`/api/stats` 监控接口、限流参数及 CLI 完整参数速查见 [使用手册 · VPS 部署](docs/user-guide.md#7-自托管-vps-部署指南)。
 
 ### 3. 从源码构建与测试
 
@@ -71,10 +73,11 @@ Linux 单机多命名空间游戏流量烟雾测试：`sudo python3 internal/age
 | 文档 | 说明 |
 | --- | --- |
 | [项目主页](https://ljyloi.github.io/lanparty/) | 交互式星型拓扑展示、四端快速上手与游戏速查 |
-| [使用手册（网页版）](https://ljyloi.github.io/lanparty/guide.html) / [Markdown](docs/user-guide.md) | 安装配置、游戏联机实操、网络体检解读、VPS 部署、CLI 参数与排障 FAQ |
+| [使用手册（网页版）](https://ljyloi.github.io/lanparty/guide.html) / [Markdown](docs/user-guide.md) | 安装配置、游戏联机实操、开黑语音与文件互传、VPS 部署、CLI 参数与排障 FAQ |
 | [穿透原理 Lab](https://ljyloi.github.io/lanparty/how-it-works.html) | 交互式演示：4-over-6 封装、单端口字节分流、双端对称反对角与生日悖论模拟器 |
 | [NAT 穿透技术白皮书](docs/nat-traversal.md) | 双端口 NAT 分类算法、对称型穿透数学推导与学术论文参考 |
-| [架构与协议设计](docs/design.md) | 整体架构、信令与 UDP 帧格式、TUN 拦截与三端网卡调优设计 |
+| [架构与协议设计](docs/design.md) | 整体架构、信令与 UDP 帧格式、TUN 拦截、语音/文件互传与 P0 QoS 概览 |
+| [语音与文件互传详细设计](docs/voice-and-transfer-design.md) | 双模 SFU 开黑语音容灾、端到端加密、点对点/共享架互传与按需 `/32` 直连协议 |
 
 ---
 
@@ -83,14 +86,21 @@ Linux 单机多命名空间游戏流量烟雾测试：`sudo python3 internal/age
 ```text
 lanparty/
 ├── cmd/
-│   ├── server/          # 公网服务端（大厅 + WSS 信令 + 双端口探测 + 加密 UDP 中继）
+│   ├── server/          # 公网服务端（大厅 + WSS 信令 + 双端口探测 + 加密 UDP/语音中继）
 │   ├── agent/           # 跨平台 CLI 客户端（-invite / -list / -net-check / -version）
-│   └── gui/             # Wails 便携 GUI（内嵌前端资源，复用 Agent）
-├── pkg/protocol/        # 信令协议、UDP 包分流、Relay/Punch 编解码与 LP1 邀请口令
+│   └── gui/             # Wails 便携 GUI（内嵌前端资源，复用 Agent / AudioWorklet 语音桥）
+├── pkg/
+│   ├── protocol/        # 信令协议、UDP 包分流、Relay/Punch/Voice 帧编解码与 LP1 邀请口令
+│   └── roomcrypto/      # X25519 + ChaCha20-Poly1305 端到端语音加密与安全路径校验
 ├── internal/
-│   ├── server/          # 内存大厅、NAT 策略协商、房间管理与中继令牌桶限流
+│   ├── server/          # 内存大厅、NAT 策略协商、房间共享架、双模语音频道与中继/语音限流
 │   ├── version/         # 构建版本与提交号注入
-│   └── agent/           # netstack（双栈复用/对称打洞/路径择优）与 tunnel（WG/拦截/三端网卡）
+│   └── agent/
+│       ├── netstack/    # 双栈复用、代理 TUN 绕过、对称打洞与路径择优
+│       ├── tunnel/      # 用户态 WireGuard、广播拦截、Host L3 转发与 P0 语音 QoS
+│       ├── voice/       # 双模 SFU 语音引擎、Host SFU、采集 DSP、混音器与全局 PTT
+│       ├── transfer/    # 点对点与房间共享架传输引擎、LPB1 小文件流与增量同步
+│       └── shortcut/    # 非房主按需 /32 临时直连状态机（严格禁止回落 VPS 中继）
 ├── deploy/              # Caddyfile、systemd 单元、macOS .app 打包脚本
-└── docs/                # GitHub Pages 站点（主页 / 在线手册 / 交互原理 Lab）与设计文档
+└── docs/                # GitHub Pages 站点、架构文档与 voice-and-transfer-design.md
 ```

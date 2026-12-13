@@ -152,6 +152,16 @@ func (e *WireGuardEngine) InterceptStats() (broadcastSent, broadcastInjected, ho
 	return it.Stats()
 }
 
+// SetVoicePriorityPort configures the Host SFU UDP port prioritized in InterceptTUN.
+func (e *WireGuardEngine) SetVoicePriorityPort(port uint16) {
+	e.mu.Lock()
+	it := e.intercept
+	e.mu.Unlock()
+	if it != nil {
+		it.SetVoicePriorityPort(port)
+	}
+}
+
 // PingVirtualIP sends encrypted in-tunnel ICMP Echo probes to targetIP.
 func (e *WireGuardEngine) PingVirtualIP(ctx context.Context, targetIP string, count int, timeout time.Duration) (PingResult, error) {
 	e.mu.Lock()

@@ -118,3 +118,61 @@ func TestPunchFrameRoundTrip(t *testing.T) {
 		t.Fatalf("punch mismatch: got %+v, want %+v", got, orig)
 	}
 }
+
+func TestVoiceFrameRoundTripAndClassify(t *testing.T) {
+	flags := WithVoiceCodec(VoiceFlagSpeaking|VoiceFlagFEC, VoiceCodecADPCM24k)
+	if CodecFromVoiceFlags(flags) != VoiceCodecADPCM24k {
+		t.Fatalf("codec mismatch: got %v", CodecFromVoiceFlags(flags))
+	}
+	orig := VoiceFrame{
+		SessionToken: 0xAABBCCDDEEFF0011,
+		ChannelID:    0x123456789ABCDEF0,
+		SenderPeerID: 42,
+		Epoch:        3,
+		Seq:          999,
+		Timestamp:    480000,
+		Flags:        flags,
+		Payload:      []byte{1, 2, 3, 4, 5, 6, 7, 8},
+	}
+	raw := EncodeVoiceFrame(orig)
+	if ClassifyPacket(raw) != PacketVoiceData {
+		t.Fatalf("ClassifyPacket(voice) = %v, want PacketVoiceData", ClassifyPacket(raw))
+	}
+	got, err := DecodeVoiceFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeVoiceFrame: %v", err)
+	}
+	if got.SessionToken != orig.SessionToken || got.ChannelID != orig.ChannelID ||
+		got.SenderPeerID != orig.SenderPeerID || got.Epoch != orig.Epoch ||
+		got.Seq != orig.Seq || got.Timestamp != orig.Timestamp || got.Flags != orig.Flags ||
+		!bytes.Equal(got.Payload, orig.Payload) {
+		t.Fatalf("voice frame mismatch: got %+v, want %+v", got, orig)
+	}
+
+	ping := VoicePingFrame{
+		IsPong:       false,
+		SessionToken: 111,
+		ChannelID:    222,
+		SenderPeerID: 333,
+		Nonce:        444,
+		Timestamp:    555,
+	}
+	rawPing := EncodeVoicePingFrame(ping)
+	if ClassifyPacket(rawPing) != PacketVoicePing {
+		t.Fatalf("ClassifyPacket(voicePing) = %v", ClassifyPacket(rawPing))
+	}
+	gotPing, err := DecodeVoicePingFrame(rawPing)
+	if err != nil || gotPing != ping {
+		t.Fatalf("DecodeVoicePingFrame: got=%+v err=%v", gotPing, err)
+	}
+
+	ping.IsPong = true
+	rawPong := EncodeVoicePingFrame(ping)
+	if ClassifyPacket(rawPong) != PacketVoicePong {
+		t.Fatalf("ClassifyPacket(voicePong) = %v", ClassifyPacket(rawPong))
+	}
+	gotPong, err := DecodeVoicePingFrame(rawPong)
+	if err != nil || gotPong != ping {
+		t.Fatalf("DecodeVoicePingFrame(pong): got=%+v err=%v", gotPong, err)
+	}
+}
