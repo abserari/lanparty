@@ -106,9 +106,11 @@ func (p incomingWG) release() {
 }
 
 type echoResult struct {
-	fromV6   bool
-	src      *net.UDPAddr
-	observed string
+	fromV6      bool
+	src         *net.UDPAddr
+	observed    string
+	stunTxID    [12]byte
+	hasSTUNTxID bool
 }
 
 type peerEntry struct {
@@ -578,19 +580,16 @@ func (b *MagicBind) ProbeEndpointsWithEcho2(ctx context.Context, relayTarget, ec
 	// 2. Fallback: when server Echo2 is unavailable or blocked, probe a public RFC 5389 STUN
 	// server from this exact same udp4 socket to classify Cone vs Symmetric NAT.
 	if result.V4Relay != nil && !result.V4Relay.IP.IsLoopback() {
-		for _, srv := range defaultFallbackSTUNServers {
+		stunTargets := resolveSTUNTargetsParallel(ctx, defaultFallbackSTUNServers, result.V4Relay.IP, b.mux.uplink)
+		for _, stunAddr := range stunTargets {
 			if ctx.Err() != nil {
 				return result
 			}
-			stunAddr, err := resolveUDPAddrForUplink(ctx, "udp4", srv, b.mux.uplink)
-			if err != nil || stunAddr.IP.Equal(result.V4Relay.IP) {
-				continue
-			}
-			req, _ := buildSTUNBindingRequest()
+			req, txID := buildSTUNBindingRequest()
 			if err := b.mux.SendTo(stunAddr, req); err != nil {
 				continue
 			}
-			timer := time.NewTimer(550 * time.Millisecond)
+			timer := time.NewTimer(stunPerServerTimeout)
 			matched := false
 			for !matched {
 				select {
@@ -600,7 +599,7 @@ func (b *MagicBind) ProbeEndpointsWithEcho2(ctx context.Context, relayTarget, ec
 				case <-timer.C:
 					matched = true
 				case res := <-echoCh:
-					if res.fromV6 || !sameUDPAddr(res.src, stunAddr) {
+					if res.fromV6 || !sameUDPAddr(res.src, stunAddr) || !res.hasSTUNTxID || res.stunTxID != txID {
 						continue
 					}
 					p2Addr, err := ParseUDPAddr(res.observed)
@@ -1000,18 +999,22 @@ func (b *MagicBind) handlePacket(kind protocol.PacketKind, src *net.UDPAddr, pay
 		b.echoMu.Lock()
 		ch := b.echoCh
 		b.echoMu.Unlock()
-		if ch == nil {
+		if ch == nil || len(payload) < stunHeaderSize {
 			return
 		}
 		ap, err := parseSTUNBindingResponse(payload, nil)
 		if err != nil || !ap.IsValid() {
 			return
 		}
+		var txID [12]byte
+		copy(txID[:], payload[8:20])
 		select {
 		case ch <- echoResult{
-			fromV6:   src != nil && src.IP.To4() == nil,
-			src:      cloneUDPAddr(src),
-			observed: ap.String(),
+			fromV6:      src != nil && src.IP.To4() == nil,
+			src:         cloneUDPAddr(src),
+			observed:    ap.String(),
+			stunTxID:    txID,
+			hasSTUNTxID: true,
 		}:
 		default:
 		}

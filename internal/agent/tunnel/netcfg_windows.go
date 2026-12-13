@@ -3,23 +3,41 @@
 package tunnel
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
 
+type winProfileTask struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+var (
+	winProfileMu    sync.Mutex
+	winProfileTasks = make(map[string]*winProfileTask)
+)
+
+func winFirewallRuleDisplayName(adapterName string) string {
+	return fmt.Sprintf("LANParty Virtual LAN (%s)", adapterName)
+}
+
 // ConfigureAdapter applies IPv4 address, subnet mask, MTU (1280), Interface Metric=1,
-// targeted broadcast/multicast routes, and switches the adapter's Windows Firewall
-// profile from Public to Private asynchronously.
+// targeted broadcast/multicast routes, a virtual-subnet-scoped inbound Windows Firewall
+// allow rule, and switches the adapter's Windows Firewall profile from Public to Private.
 func ConfigureAdapter(cfg AdapterConfig) error {
 	mask := "255.255.255.0"
+	subnetCIDR := "10.10.0.0/24"
 	if _, ipNet, err := net.ParseCIDR(cfg.SubnetCIDR); err == nil && len(ipNet.Mask) == 4 {
 		mask = fmt.Sprintf("%d.%d.%d.%d", ipNet.Mask[0], ipNet.Mask[1], ipNet.Mask[2], ipNet.Mask[3])
+		subnetCIDR = ipNet.String()
 	}
 
 	if err := runNetsh("interface", "ip", "set", "address",
@@ -48,42 +66,116 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 		}
 	}
 
-	// Windows NLA (Network Location Awareness) takes a short moment to register the
-	// new Wintun adapter profile; switch it to Private in background with brief retries
-	// so inbound LAN game packets are not blocked by Windows Defender Firewall.
-	go setPrivateNetworkProfile(cfg.Name)
+	// Cancel any prior background setup goroutine for this adapter name, then launch
+	// scoped Windows Firewall rule + NLA Private profile setup asynchronously.
+	profileCtx, cancel := context.WithCancel(context.Background())
+	task := &winProfileTask{
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	winProfileMu.Lock()
+	prev := winProfileTasks[cfg.Name]
+	winProfileTasks[cfg.Name] = task
+	winProfileMu.Unlock()
+	if prev != nil {
+		prev.cancel()
+	}
+
+	go func() {
+		defer func() {
+			winProfileMu.Lock()
+			if winProfileTasks[cfg.Name] == task {
+				delete(winProfileTasks, cfg.Name)
+			}
+			winProfileMu.Unlock()
+			close(task.done)
+		}()
+		setupFirewallAndPrivateProfile(profileCtx, cfg.Name, subnetCIDR)
+	}()
 
 	log.Printf("[netcfg/windows] configured adapter=%s ip=%s mask=%s mtu=%d metric=%d routes=%v",
 		cfg.Name, cfg.VirtualIP, mask, cfg.MTU, cfg.Metric, targetedBroadcastRoutes)
 	return nil
 }
 
-// CleanupAdapter removes temporary broadcast/multicast routes; closing the Wintun handle
-// destroys the virtual adapter itself with zero OS residue.
+// CleanupAdapter removes temporary broadcast/multicast routes and the temporary virtual-LAN
+// firewall rule; closing the Wintun handle destroys the virtual adapter itself with zero OS residue.
 func CleanupAdapter(name string) error {
+	winProfileMu.Lock()
+	task := winProfileTasks[name]
+	delete(winProfileTasks, name)
+	winProfileMu.Unlock()
+
+	if task != nil {
+		task.cancel()
+		select {
+		case <-task.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
 	for _, prefix := range targetedBroadcastRoutes {
 		_ = runNetsh("interface", "ipv4", "delete", "route", prefix, name, "store=active")
 	}
+	_ = runNetsh("advfirewall", "firewall", "delete", "rule",
+		fmt.Sprintf("name=%s", winFirewallRuleDisplayName(name)))
 	log.Printf("[netcfg/windows] adapter %s cleaned up and closed", name)
 	return nil
 }
 
-func setPrivateNetworkProfile(adapterName string) {
-	// Pass adapter name via environment variable to avoid PowerShell quoting/injection issues.
+func setupFirewallAndPrivateProfile(ctx context.Context, adapterName, subnetCIDR string) {
+	ruleName := winFirewallRuleDisplayName(adapterName)
+
+	// 1. Add an inbound allow rule scoped strictly to BOTH the LANParty Wintun adapter
+	// AND authenticated WireGuard peers in subnetCIDR (e.g. 10.10.0.0/24).
+	// Unlike Set-NetConnectionProfile, this takes effect immediately without waiting for NLA
+	// and prevents Windows Defender Firewall from silently dropping inbound game ports even
+	// if a game executable was never whitelisted on Public/Private profiles.
+	const fwScript = `Remove-NetFirewallRule -DisplayName $env:LANPARTY_FW_RULE -ErrorAction SilentlyContinue; ` +
+		`New-NetFirewallRule -DisplayName $env:LANPARTY_FW_RULE -Direction Inbound -Action Allow ` +
+		`-InterfaceAlias $env:LANPARTY_ADAPTER -RemoteAddress $env:LANPARTY_SUBNET -Profile Any -ErrorAction Stop | Out-Null`
+
+	if ctx.Err() == nil {
+		cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fwScript)
+		hideConsoleWindow(cmd)
+		cmd.Env = append(cmd.Environ(),
+			"LANPARTY_ADAPTER="+adapterName,
+			"LANPARTY_SUBNET="+subnetCIDR,
+			"LANPARTY_FW_RULE="+ruleName,
+		)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			log.Printf("[netcfg/windows] inbound firewall rule added adapter=%s subnet=%s", adapterName, subnetCIDR)
+		} else if ctx.Err() == nil {
+			log.Printf("[netcfg/windows] warning: failed to add inbound firewall rule for %s: %v (%s)",
+				adapterName, err, string(out))
+		}
+	}
+
+	// 2. Also switch the NLA profile to Private (best-effort with brief retries) so games
+	// that inspect Windows's network category see a Private LAN.
 	const psScript = `$p = Get-NetConnectionProfile -InterfaceAlias $env:LANPARTY_ADAPTER -ErrorAction Stop; ` +
 		`if ($p.NetworkCategory -ne 'Private') { Set-NetConnectionProfile -InterfaceIndex $p.InterfaceIndex -NetworkCategory Private }`
 
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
-			time.Sleep(800 * time.Millisecond)
+			timer := time.NewTimer(800 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
-		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psScript)
+		if ctx.Err() != nil {
+			return
+		}
+		cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psScript)
 		hideConsoleWindow(cmd)
 		cmd.Env = append(cmd.Environ(), "LANPARTY_ADAPTER="+adapterName)
 		if out, err := cmd.CombinedOutput(); err == nil {
 			log.Printf("[netcfg/windows] adapter=%s network profile set to Private", adapterName)
 			return
-		} else if attempt == 3 {
+		} else if attempt == 3 && ctx.Err() == nil {
 			log.Printf("[netcfg/windows] warning: failed to set Private network profile for %s: %v (%s)",
 				adapterName, err, string(out))
 		}

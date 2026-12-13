@@ -5,12 +5,12 @@ import (
 )
 
 func TestIsVirtualAdapterName(t *testing.T) {
-	for _, v := range []string{"Meta", "Meta Tunnel", "LANParty", "Tailscale", "Clash", "Mihomo", "VirtualBox Host-Only Ethernet Adapter", "utun3"} {
+	for _, v := range []string{"Meta", "Meta Tunnel", "LANParty", "Tailscale", "Clash", "Mihomo", "VirtualBox Host-Only Ethernet Adapter", "utun3", "zt01234567"} {
 		if !isVirtualAdapterName(v) {
 			t.Errorf("isVirtualAdapterName(%q) = false, want true", v)
 		}
 	}
-	for _, p := range []string{"以太网", "WLAN", "Realtek Gaming 2.5GbE Family Controller", "en0", "eth0"} {
+	for _, p := range []string{"以太网", "WLAN", "Realtek Gaming 2.5GbE Family Controller", "ZTE Mobile Broadband Network Adapter", "en0", "eth0"} {
 		if isVirtualAdapterName(p) {
 			t.Errorf("isVirtualAdapterName(%q) = true, want false", p)
 		}

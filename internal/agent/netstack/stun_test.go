@@ -110,3 +110,22 @@ func TestProbeLocalIPv4NATWithSTUNLive(t *testing.T) {
 	t.Logf("live STUN NAT detection: type=%q stride=%d observed=%v (v4_proxy=%v:%q phys=%q)",
 		natType, stride, obs, uplink.V4ProxyTUN, uplink.V4ProxyName, uplink.V4IfName)
 }
+
+func TestResolveSTUNTargetsParallel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	servers := []string{
+		"198.51.100.1:3478",  // skipped
+		"203.0.113.10:3478",  // kept #1
+		"203.0.113.10:19302", // duplicate IP -> dropped
+		"203.0.113.20:3478",  // kept #2
+	}
+	got := resolveSTUNTargetsParallel(ctx, servers, net.IPv4(198, 51, 100, 1), PhysicalUplink{})
+	if len(got) != 2 {
+		t.Fatalf("resolveSTUNTargetsParallel returned %d targets (%v), want 2", len(got), got)
+	}
+	if got[0].String() != "203.0.113.10:3478" || got[1].String() != "203.0.113.20:3478" {
+		t.Fatalf("unexpected resolved order/targets: %v", got)
+	}
+}
