@@ -1,0 +1,196 @@
+package mobile
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ljyloi/lanparty/internal/agent/tunnel"
+	"github.com/ljyloi/lanparty/internal/server"
+	"github.com/ljyloi/lanparty/pkg/protocol"
+)
+
+type testCallback struct {
+	mu      sync.Mutex
+	readyCh chan sessionSnapshot
+	stopCh  chan mobileEvent
+	events  []mobileEvent
+	opened  bool
+	closed  bool
+}
+
+func newTestCallback() *testCallback {
+	return &testCallback{
+		readyCh: make(chan sessionSnapshot, 2),
+		stopCh:  make(chan mobileEvent, 2),
+	}
+}
+
+func (c *testCallback) OpenTunnel(_, _ string, _ int32) (int32, error) {
+	c.mu.Lock()
+	c.opened = true
+	c.mu.Unlock()
+	return -1, nil
+}
+
+func (c *testCallback) CloseTunnel() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+}
+
+func (c *testCallback) OnEvent(eventJSON string) {
+	var evt mobileEvent
+	if err := json.Unmarshal([]byte(eventJSON), &evt); err != nil {
+		return
+	}
+	c.mu.Lock()
+	c.events = append(c.events, evt)
+	c.mu.Unlock()
+
+	if evt.Type == "ready" && evt.Snapshot != nil {
+		select {
+		case c.readyCh <- *evt.Snapshot:
+		default:
+		}
+	}
+	if evt.Type == "stopped" {
+		select {
+		case c.stopCh <- evt:
+		default:
+		}
+	}
+}
+
+func TestParseInviteJSON(t *testing.T) {
+	code, err := protocol.EncodeInvite(protocol.InvitePayload{
+		ServerURL:   "wss://party.example.com/ws",
+		GroupSecret: "secret-1",
+		RoomCode:    "HOME-STREAM",
+		RoomPass:    "1234",
+	})
+	if err != nil {
+		t.Fatalf("EncodeInvite failed: %v", err)
+	}
+	raw, err := ParseInviteJSON("lanparty://join/" + code)
+	if err != nil {
+		t.Fatalf("ParseInviteJSON failed: %v", err)
+	}
+	var got protocol.InvitePayload
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("unmarshal parsed invite failed: %v", err)
+	}
+	if got.ServerURL != "wss://party.example.com/ws" || got.RoomCode != "HOME-STREAM" || got.RoomPass != "1234" {
+		t.Fatalf("unexpected parsed invite: %+v", got)
+	}
+}
+
+func TestMobileSessionHostAndGuestWithListRoomsAndPing(t *testing.T) {
+	srvCfg := server.DefaultConfig()
+	srvCfg.HTTPAddr = "127.0.0.1:0"
+	srvCfg.UDPAddr = "127.0.0.1:0"
+	srvCfg.UDPAddr2 = "off"
+	srvCfg.GroupSecret = "android-test-secret"
+	srvCfg.ReconnectGrace = time.Second
+
+	srv := server.New(srvCfg)
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	httpAddr, _, srvDone, err := srv.Start(srvCtx)
+	if err != nil {
+		srvCancel()
+		t.Fatalf("srv.Start failed: %v", err)
+	}
+	defer func() {
+		srvCancel()
+		<-srvDone
+	}()
+
+	wsURL := "ws://" + httpAddr + "/ws"
+
+	hostCB := newTestCallback()
+	hostCfg, _ := json.Marshal(sessionConfig{
+		ServerURL:   wsURL,
+		GroupSecret: "android-test-secret",
+		RoomCode:    "MOONLIGHT",
+		Role:        "host",
+		PlayerName:  "HomePC",
+		Game:        "Sunshine",
+	})
+	hostSess, err := startSessionWithOptions(string(hostCfg), hostCB, tunnel.NewMemoryTUN("host-mem", 1280))
+	if err != nil {
+		t.Fatalf("start host session failed: %v", err)
+	}
+	defer func() {
+		hostSess.Stop()
+		hostSess.WaitStopped()
+	}()
+
+	select {
+	case snap := <-hostCB.readyCh:
+		if snap.VirtualIP != "10.10.0.1" {
+			t.Fatalf("host VirtualIP = %q, want 10.10.0.1", snap.VirtualIP)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for host ready")
+	}
+
+	roomsJSON, err := ListRoomsJSON(wsURL, "android-test-secret")
+	if err != nil {
+		t.Fatalf("ListRoomsJSON failed: %v", err)
+	}
+	if !strings.Contains(roomsJSON, "MOONLIGHT") {
+		t.Fatalf("expected MOONLIGHT in rooms JSON, got %s", roomsJSON)
+	}
+
+	guestCB := newTestCallback()
+	guestCfg, _ := json.Marshal(sessionConfig{
+		ServerURL:   wsURL,
+		GroupSecret: "android-test-secret",
+		RoomCode:    "MOONLIGHT",
+		Role:        "guest",
+		PlayerName:  "AndroidPad",
+	})
+	guestSess, err := startSessionWithOptions(string(guestCfg), guestCB, tunnel.NewMemoryTUN("guest-mem", 1280))
+	if err != nil {
+		t.Fatalf("start guest session failed: %v", err)
+	}
+
+	select {
+	case snap := <-guestCB.readyCh:
+		if snap.VirtualIP != "10.10.0.2" || snap.HostIP != "10.10.0.1" {
+			t.Fatalf("unexpected guest ready snapshot: %+v", snap)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for guest ready")
+	}
+
+	// Verify in-tunnel ICMP ping works through the mobile session API.
+	pingJSON, err := guestSess.PingVirtualIP("10.10.0.1", 2)
+	if err != nil {
+		t.Fatalf("PingVirtualIP failed: %v", err)
+	}
+	var pingRes struct {
+		Received int `json:"received"`
+	}
+	if err := json.Unmarshal([]byte(pingJSON), &pingRes); err != nil {
+		t.Fatalf("unmarshal ping JSON failed: %v", err)
+	}
+	if pingRes.Received == 0 {
+		t.Fatalf("expected at least 1 ping reply, got %s", pingJSON)
+	}
+
+	guestSess.Stop()
+	guestSess.WaitStopped()
+
+	select {
+	case evt := <-guestCB.stopCh:
+		if evt.Error != "" {
+			t.Fatalf("unexpected stop error: %s", evt.Error)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for guest stopped event")
+	}
+}
