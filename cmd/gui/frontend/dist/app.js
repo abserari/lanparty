@@ -413,14 +413,19 @@ function renderTopology(members) {
   let host = currentMembers.find(function (m) { return m.role === 'host'; }) || currentMembers[0];
   const guests = currentMembers.filter(function (m) { return m !== host; });
 
+  const hubX = guests.length === 1 ? (cx - 72) : cx;
+  const hubY = cy;
   const radius = guests.length <= 2 ? 96 : 82;
   const startAngle = guests.length === 2 ? Math.PI : (-Math.PI / 2);
   const nodes = guests.map(function (g, i) {
+    if (guests.length === 1) {
+      return { member: g, x: cx + 72, y: cy };
+    }
     const angle = startAngle + (2 * Math.PI * i) / Math.max(guests.length, 1);
     return {
       member: g,
-      x: cx + Math.cos(angle) * radius,
-      y: cy + Math.sin(angle) * (radius * 0.82)
+      x: hubX + Math.cos(angle) * radius,
+      y: hubY + Math.sin(angle) * (radius * 0.82)
     };
   });
 
@@ -434,7 +439,7 @@ function renderTopology(members) {
     }
     const stroke = tierColor(edgeTier);
     const lineAttrs = {
-      x1: cx, y1: cy, x2: n.x, y2: n.y,
+      x1: hubX, y1: hubY, x2: n.x, y2: n.y,
       stroke: stroke,
       'stroke-width': m.is_self || host.is_self ? 2 : 1.4,
       'stroke-opacity': m.online ? 0.9 : 0.45
@@ -445,8 +450,8 @@ function renderTopology(members) {
     svg.appendChild(svgEl('line', lineAttrs));
 
     if (rttLabel) {
-      const mx = (cx + n.x) / 2;
-      const my = (cy + n.y) / 2;
+      const mx = (hubX + n.x) / 2;
+      const my = (hubY + n.y) / 2;
       svg.appendChild(svgEl('rect', {
         x: mx - 22, y: my - 9, width: 44, height: 16, rx: 4,
         fill: cSurface, stroke: cBorder, 'stroke-width': 0.8
@@ -461,20 +466,20 @@ function renderTopology(members) {
   });
 
   svg.appendChild(svgEl('circle', {
-    cx: cx, cy: cy, r: 24,
+    cx: hubX, cy: hubY, r: 24,
     fill: cSurface,
     stroke: host.online ? cAccent : cWarn,
     'stroke-width': 2
   }));
   const hubIp = svgEl('text', {
-    x: cx, y: cy - 2, 'text-anchor': 'middle',
+    x: hubX, y: hubY - 2, 'text-anchor': 'middle',
     fill: cText, 'font-size': 10, 'font-family': 'var(--font-mono)', 'font-weight': 600
   });
   hubIp.textContent = '.1';
   svg.appendChild(hubIp);
 
   const hubName = svgEl('text', {
-    x: cx, y: cy + 11, 'text-anchor': 'middle',
+    x: hubX, y: hubY + 11, 'text-anchor': 'middle',
     fill: cMuted, 'font-size': 9.5
   });
   hubName.textContent = (host.player_name || 'Host').slice(0, 8);
@@ -482,7 +487,7 @@ function renderTopology(members) {
 
   if (host.network_label) {
     const hubNat = svgEl('text', {
-      x: cx, y: cy + 35, 'text-anchor': 'middle',
+      x: hubX, y: hubY + 35, 'text-anchor': 'middle',
       fill: cMuted, 'font-size': 8.5, 'font-family': 'var(--font-mono)'
     });
     hubNat.textContent = host.network_label;
@@ -536,7 +541,7 @@ function renderTopology(members) {
   });
 
   if (window.LPTransferUI && typeof window.LPTransferUI.decorateTopology === 'function') {
-    window.LPTransferUI.decorateTopology(svg, nodes, { cx: cx, cy: cy, host: host });
+    window.LPTransferUI.decorateTopology(svg, nodes, { cx: hubX, cy: hubY, host: host });
   }
 }
 
@@ -1176,6 +1181,10 @@ async function connectSignalingAndRefresh(manual) {
 
     if (res.connected) {
       addLog('sig', '信令节点已连接：' + displayServerHost(res.server_url) + ' (' + (res.latency_ms || 0).toFixed(0) + ' ms)');
+      const caps = Array.isArray(res.capabilities) ? res.capabilities : [];
+      if (caps.indexOf('voice') === -1 || caps.indexOf('transfer') === -1) {
+        addLog('warn', '提示：当前信令服务端版本较旧，虚拟局域网联机正常，但暂不支持房间语音与文件传输，请升级服务端 lanparty-server 至 v0.4.0+');
+      }
       if (res.rooms_error) {
         cachedRooms = [];
         renderRooms('拉取房间失败：' + res.rooms_error);

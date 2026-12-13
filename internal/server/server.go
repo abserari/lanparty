@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ljyloi/lanparty/internal/version"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
@@ -283,9 +284,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	info := map[string]any{
-		"relay_addr":  s.advertisedRelayAddr(),
-		"subnet_cidr": s.cfg.SubnetCIDR,
-		"mtu":         s.cfg.MTU,
+		"version":      version.Version,
+		"capabilities": []string{"voice", "transfer", "shelf", "shortcut"},
+		"relay_addr":   s.advertisedRelayAddr(),
+		"subnet_cidr":  s.cfg.SubnetCIDR,
+		"mtu":          s.cfg.MTU,
 	}
 	if echo2 := s.advertisedEcho2Addr(); echo2 != "" {
 		info["echo2_addr"] = echo2

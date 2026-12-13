@@ -792,6 +792,53 @@ func (m *Manager) HandleCancel(evt protocol.TransferCancel) {
 	}
 }
 
+// FailPendingOnUnsupported immediately fails any pending outgoing direct offers or pending shelf pulls
+// when an older signaling server rejects new transfer/shelf signaling messages with unsupported_type.
+func (m *Manager) FailPendingOnUnsupported(reason string) int {
+	if strings.TrimSpace(reason) == "" {
+		reason = "当前信令服务器版本较旧，不支持文件传输/共享架信令，请升级服务端 lanparty-server"
+	}
+	now := time.Now()
+	var (
+		failedViews  []TransferView
+		revokeTokens []string
+		revokeIDs    []string
+	)
+	m.mu.Lock()
+	for id, mt := range m.transfers {
+		if mt == nil || mt.view.State != StatePending || mt.cancel != nil {
+			continue
+		}
+		mt.view.State = StateFailed
+		mt.view.Error = reason
+		mt.view.BytesPerSec = 0
+		mt.view.ETASeconds = 0
+		mt.view.UpdatedAt = now
+		closeTransferDoneLocked(mt)
+		failedViews = append(failedViews, mt.view)
+		revokeIDs = append(revokeIDs, id)
+		if offer, ok := m.outgoingOffers[id]; ok {
+			if offer.grantToken != "" {
+				revokeTokens = append(revokeTokens, offer.grantToken)
+			}
+			delete(m.outgoingOffers, id)
+		}
+		delete(m.pendingPullReqs, id)
+	}
+	m.mu.Unlock()
+
+	for _, tok := range revokeTokens {
+		m.server.RevokeGrant(tok)
+	}
+	for _, id := range revokeIDs {
+		m.server.RevokeByTransferID(id)
+	}
+	for _, v := range failedViews {
+		m.emitProgress(v)
+	}
+	return len(failedViews)
+}
+
 // --- Room Shared Shelf ---
 
 // PublishToShelf scans localPath, caches its manifest locally, and publishes metadata to the room shelf.

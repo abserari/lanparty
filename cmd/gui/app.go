@@ -154,14 +154,16 @@ type NetworkResult struct {
 }
 
 type SignalingConnectResult struct {
-	ServerURL    string                 `json:"server_url"`
-	Connected    bool                   `json:"connected"`
-	LatencyMs    float64                `json:"latency_ms"`
-	Rooms        []protocol.RoomSummary `json:"rooms"`
-	RoomsError   string                 `json:"rooms_error,omitempty"`
-	Network      *NetworkResult         `json:"network,omitempty"`
-	NetworkError string                 `json:"network_error,omitempty"`
-	Error        string                 `json:"error,omitempty"`
+	ServerURL     string                 `json:"server_url"`
+	ServerVersion string                 `json:"server_version,omitempty"`
+	Capabilities  []string               `json:"capabilities,omitempty"`
+	Connected     bool                   `json:"connected"`
+	LatencyMs     float64                `json:"latency_ms"`
+	Rooms         []protocol.RoomSummary `json:"rooms"`
+	RoomsError    string                 `json:"rooms_error,omitempty"`
+	Network       *NetworkResult         `json:"network,omitempty"`
+	NetworkError  string                 `json:"network_error,omitempty"`
+	Error         string                 `json:"error,omitempty"`
 }
 
 type LogEvent struct {
@@ -437,6 +439,11 @@ func (a *App) ConnectSignaling(serverURL, relayAddr, groupSecret string) Signali
 		res.RoomsError = listErr.Error()
 	} else if rooms != nil {
 		res.Rooms = rooms
+	}
+
+	if info, infoErr := signaling.FetchServerInfo(ctx, serverURL); infoErr == nil {
+		res.ServerVersion = info.Version
+		res.Capabilities = info.Capabilities
 	}
 
 	wg.Wait()

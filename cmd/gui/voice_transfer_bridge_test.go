@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -222,5 +223,72 @@ func TestOpenTransferFolderValidationAndBridgeHelpers(t *testing.T) {
 	}
 	if err := app.ClearCompletedTransfers(); err != nil {
 		t.Fatalf("ClearCompletedTransfers failed on valid manager: %v", err)
+	}
+}
+
+func TestLegacyServerUnsupportedSignalingHandling(t *testing.T) {
+	msg := formatSignalingErrorForUser("unsupported_type", "unsupported signaling message type", "房间语音")
+	if !strings.Contains(msg, "版本较旧") || !strings.Contains(msg, "lanparty-server") {
+		t.Fatalf("expected friendly Chinese upgrade message, got %q", msg)
+	}
+
+	app := NewApp()
+	defer func() {
+		_ = app.LeaveVoiceChannel()
+		app.voice.closeBridge()
+	}()
+
+	// 1. In-room voice_join waiter receives translated Chinese upgrade error on unsupported_type.
+	errCh := make(chan error, 1)
+	app.voice.mu.Lock()
+	app.voice.joinErrCh = errCh
+	app.voice.mu.Unlock()
+
+	app.handleRoomSignalingError(protocol.ErrorPayload{
+		Code:    "unsupported_type",
+		Message: "unsupported signaling message type",
+	})
+	select {
+	case err := <-errCh:
+		if !strings.Contains(err.Error(), "升级") {
+			t.Fatalf("expected upgrade guidance error, got %v", err)
+		}
+	default:
+		t.Fatal("expected pending voice_join waiter to receive error")
+	}
+
+	// 2. Pending outgoing transfer offer immediately fails with clear message on unsupported_type.
+	tm := transfer.NewManager(transfer.ManagerConfig{
+		LocalPeerID: 2,
+		LocalName:   "Bob",
+		LocalRole:   protocol.RoleGuest,
+		BindIP:      "127.0.0.1",
+		Send:        func(protocol.MessageType, any) error { return nil },
+	})
+	defer tm.Close()
+	app.mu.Lock()
+	app.transferMgr = tm
+	app.mu.Unlock()
+
+	tmpFile := filepath.Join(t.TempDir(), "test.bin")
+	if err := os.WriteFile(tmpFile, []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	transferID, err := tm.SendToPeer(context.Background(), 1, tmpFile)
+	if err != nil {
+		t.Fatalf("SendToPeer: %v", err)
+	}
+	if transferID == "" {
+		t.Fatalf("expected non-empty transferID")
+	}
+
+	app.handleRoomSignalingError(protocol.ErrorPayload{
+		Code:    "unsupported_type",
+		Message: "unsupported signaling message type",
+	})
+
+	transfers := tm.ActiveTransfers()
+	if len(transfers) != 1 || transfers[0].State != transfer.StateFailed || !strings.Contains(transfers[0].Error, "版本较旧") {
+		t.Fatalf("expected pending transfer to fail with legacy-server message, got %+v", transfers)
 	}
 }

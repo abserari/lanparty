@@ -465,7 +465,11 @@ func (a *App) ListVoiceChannels(serverURL, groupSecret string) ([]protocol.Voice
 		return nil, err
 	}
 	defer client.Close()
-	return client.ListVoiceChannels(ctx, strings.TrimSpace(groupSecret))
+	channels, err := client.ListVoiceChannels(ctx, strings.TrimSpace(groupSecret))
+	if err != nil {
+		return nil, formatSignalingRejectionError(err, "语音信令")
+	}
+	return channels, nil
 }
 
 // JoinVoiceChannel joins either a pre-game lobby voice channel (zero TUN/admin) or the active room's voice channel.
@@ -770,7 +774,7 @@ func (a *App) joinStandaloneVoiceWithToken(
 	})
 	if err != nil {
 		_ = client.Close()
-		return voice.TelemetrySnapshot{}, err
+		return voice.TelemetrySnapshot{}, formatSignalingRejectionError(err, "语音频道")
 	}
 
 	// Normalize server's advertised relay address if it uses wildcard host (e.g. ":3478").
@@ -1144,7 +1148,36 @@ func (a *App) handleRoomVoiceJoined(resp protocol.VoiceJoinedResponse) {
 	}
 }
 
-// handleRoomSignalingError unblocks any pending in-room voice_join waiter with the server error.
+func formatSignalingErrorForUser(code, rawMsg, feature string) string {
+	if strings.EqualFold(strings.TrimSpace(code), "unsupported_type") {
+		if feature == "" {
+			feature = "房间语音或文件传输"
+		}
+		return fmt.Sprintf("当前信令服务器版本较旧，不支持%s；请将服务端 lanparty-server 升级至 v0.4.0 或更高版本", feature)
+	}
+	msg := strings.TrimSpace(rawMsg)
+	if msg == "" {
+		return strings.TrimSpace(code)
+	}
+	if strings.TrimSpace(code) != "" {
+		return fmt.Sprintf("%s (%s)", msg, strings.TrimSpace(code))
+	}
+	return msg
+}
+
+func formatSignalingRejectionError(err error, feature string) error {
+	if err == nil {
+		return nil
+	}
+	var rej *signaling.RejectionError
+	if errors.As(err, &rej) && strings.EqualFold(strings.TrimSpace(rej.Code), "unsupported_type") {
+		return errors.New(formatSignalingErrorForUser(rej.Code, rej.Message, feature))
+	}
+	return err
+}
+
+// handleRoomSignalingError unblocks any pending in-room voice_join waiter with the server error
+// and fails any pending file transfer offers if the server is a legacy version (unsupported_type).
 func (a *App) handleRoomSignalingError(ep protocol.ErrorPayload) {
 	a.voice.mu.Lock()
 	errCh := a.voice.joinErrCh
@@ -1156,16 +1189,25 @@ func (a *App) handleRoomSignalingError(ep protocol.ErrorPayload) {
 	a.voice.mu.Unlock()
 
 	if errCh != nil {
-		msg := strings.TrimSpace(ep.Message)
-		if msg == "" {
-			msg = ep.Code
-		} else if ep.Code != "" {
-			msg = fmt.Sprintf("%s (%s)", msg, ep.Code)
-		}
+		msg := formatSignalingErrorForUser(ep.Code, ep.Message, "房间语音")
 		select {
 		case errCh <- errors.New(msg):
 		default:
 		}
+		return
+	}
+
+	if strings.EqualFold(strings.TrimSpace(ep.Code), "unsupported_type") {
+		msg := formatSignalingErrorForUser(ep.Code, ep.Message, "房间语音、文件传输或共享架")
+		a.mu.Lock()
+		tm := a.transferMgr
+		a.mu.Unlock()
+		if tm != nil {
+			if n := tm.FailPendingOnUnsupported(msg); n > 0 {
+				a.emit("transfer:list", a.ActiveTransfers())
+			}
+		}
+		a.emit("agent:log", LogEvent{Tag: "warn", Message: msg})
 	}
 }
 

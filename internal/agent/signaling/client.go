@@ -93,14 +93,26 @@ func Dial(ctx context.Context, serverURL string) (*Client, error) {
 	}, nil
 }
 
-// ServerEndpoints holds the UDP endpoints advertised by GET /api/info.
+// ServerEndpoints holds the UDP endpoints and feature capabilities advertised by GET /api/info.
 type ServerEndpoints struct {
-	RelayAddr string
-	Echo2Addr string
+	RelayAddr    string
+	Echo2Addr    string
+	Version      string
+	Capabilities []string
 }
 
-// FetchServerInfo fetches the server's advertised primary UDP relay address and
-// optional secondary UDP Echo address used for dual-port symmetric NAT detection.
+// HasCapability reports whether the server advertised the given capability (e.g. "voice", "transfer").
+func (s ServerEndpoints) HasCapability(cap string) bool {
+	for _, c := range s.Capabilities {
+		if strings.EqualFold(c, cap) {
+			return true
+		}
+	}
+	return false
+}
+
+// FetchServerInfo fetches the server's advertised primary UDP relay address,
+// optional secondary UDP Echo address, and supported feature capabilities.
 func FetchServerInfo(ctx context.Context, serverURL string) (ServerEndpoints, error) {
 	endpoint, err := parseServerURL(serverURL)
 	if err != nil {
@@ -129,8 +141,10 @@ func FetchServerInfo(ctx context.Context, serverURL string) (ServerEndpoints, er
 		return ServerEndpoints{}, fmt.Errorf("GET /api/info: %s", resp.Status)
 	}
 	var info struct {
-		RelayAddr string `json:"relay_addr"`
-		Echo2Addr string `json:"echo2_addr"`
+		RelayAddr    string   `json:"relay_addr"`
+		Echo2Addr    string   `json:"echo2_addr"`
+		Version      string   `json:"version"`
+		Capabilities []string `json:"capabilities"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&info); err != nil {
 		return ServerEndpoints{}, fmt.Errorf("decode /api/info: %w", err)
@@ -149,8 +163,10 @@ func FetchServerInfo(ctx context.Context, serverURL string) (ServerEndpoints, er
 		}
 	}
 	return ServerEndpoints{
-		RelayAddr: relayAddr,
-		Echo2Addr: echo2Addr,
+		RelayAddr:    relayAddr,
+		Echo2Addr:    echo2Addr,
+		Version:      strings.TrimSpace(info.Version),
+		Capabilities: info.Capabilities,
 	}, nil
 }
 

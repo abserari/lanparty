@@ -1996,3 +1996,16 @@ input[type="number"]:focus {
     grid-template-columns: 1fr;
   }
 }
+
+.workspace,
+.view,
+.stage-stack,
+.panel,
+.panel-title {
+  min-width: 0;
+}
+
+.table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
