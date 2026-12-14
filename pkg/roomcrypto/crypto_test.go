@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestSealAndOpenKey(t *testing.T) {
@@ -247,7 +248,7 @@ func TestVoiceCipherSecurityHardening(t *testing.T) {
 
 	// 2. Purged superseded epoch cannot be resurrected via SetEpochKey.
 	vc.mu.Lock()
-	vc.graceDuration = 0
+	vc.graceDuration = -time.Second
 	vc.mu.Unlock()
 	if err := vc.SetEpochKey(2, k2); err != nil {
 		t.Fatalf("SetEpochKey(2): %v", err)
