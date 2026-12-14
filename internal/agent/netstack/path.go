@@ -167,6 +167,20 @@ func (p *PeerPathState) SetRelayFallback(addr *net.UDPAddr, now time.Time) *Cand
 	return p.UpdateCandidate(PathRelay, addr, 0, now)
 }
 
+// ClearRelayFallback explicitly removes PathRelay from the candidate set (used for
+// no-relay on-demand shortcuts so bulk traffic never falls back to VPS Relay).
+func (p *PeerPathState) ClearRelayFallback(now time.Time) *Candidate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.Candidates, PathRelay)
+	p.Active = p.selectBestLocked(now)
+	if p.Active == nil {
+		return nil
+	}
+	cp := *p.Active
+	return &cp
+}
+
 // InvalidateDirect removes all cached direct paths, forcing immediate fallback to VPS Relay.
 func (p *PeerPathState) InvalidateDirect(now time.Time) *Candidate {
 	p.mu.Lock()

@@ -13,7 +13,9 @@ import (
 
 	"github.com/ljyloi/lanparty/internal/agent"
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
+	"github.com/ljyloi/lanparty/internal/agent/shortcut"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
+	"github.com/ljyloi/lanparty/internal/agent/transfer"
 	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/internal/version"
 	"github.com/ljyloi/lanparty/pkg/protocol"
@@ -30,11 +32,17 @@ type peerRateSnap struct {
 
 type App struct {
 	ctx            context.Context
+	runCtx         context.Context
 	mu             sync.Mutex
 	cancel         context.CancelFunc
 	done           chan struct{}
 	bind           *netstack.MagicBind
 	engine         tunnel.Engine
+	agentSig       *signaling.Client
+	shortcutMgr    *shortcut.Manager
+	transferMgr    *transfer.Manager
+	shelfHostOnly  bool
+	voice          *voiceSession
 	localPeerID    uint64
 	localRole      protocol.Role
 	roster         []protocol.RoomMember
@@ -174,7 +182,9 @@ type ExitEvent struct {
 }
 
 func NewApp() *App {
-	return &App{}
+	return &App{
+		voice: newVoiceSession(),
+	}
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -216,6 +226,7 @@ func (a *App) ForceQuit() {
 	a.forceQuit = true
 	ctx := a.ctx
 	a.mu.Unlock()
+	_ = a.LeaveVoiceChannel()
 	a.StopAgent()
 	if ctx != nil {
 		wailsruntime.Quit(ctx)
@@ -223,6 +234,10 @@ func (a *App) ForceQuit() {
 }
 
 func (a *App) shutdown(context.Context) {
+	_ = a.LeaveVoiceChannel()
+	if a.voice != nil {
+		a.voice.closeBridge()
+	}
 	a.mu.Lock()
 	cancel := a.cancel
 	done := a.done
@@ -562,10 +577,12 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		parent = context.Background()
 	}
 	runCtx, cancel := context.WithCancel(parent)
+	a.runCtx = runCtx
 	a.cancel = cancel
 	a.done = make(chan struct{})
 	a.bind = nil
 	a.engine = nil
+	a.shelfHostOnly = false
 	a.localPeerID = 0
 	a.localRole = cfg.Role
 	a.roster = nil
@@ -594,6 +611,64 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.mu.Lock()
 			a.engine = eng
 			a.mu.Unlock()
+		}),
+		agent.WithSignalingObserver(func(client *signaling.Client) {
+			a.mu.Lock()
+			a.agentSig = client
+			a.mu.Unlock()
+			a.handleRoomSignalingReconnected(client)
+		}),
+		agent.WithShortcutObserver(func(mgr *shortcut.Manager) {
+			a.mu.Lock()
+			a.shortcutMgr = mgr
+			a.mu.Unlock()
+			a.emit("shortcut:list", a.ActiveShortcuts())
+		}),
+		agent.WithTransferObserver(func(mgr *transfer.Manager) {
+			a.mu.Lock()
+			a.transferMgr = mgr
+			a.mu.Unlock()
+			a.emit("shelf:sync", a.ListShelf())
+			a.emit("transfer:list", a.ActiveTransfers())
+		}),
+		agent.WithOnShortcutChange(func(info shortcut.ShortcutInfo, active bool) {
+			a.emit("shortcut:list", a.ActiveShortcuts())
+		}),
+		agent.WithTransferCallbacks(
+			func(view transfer.TransferView) {
+				a.emit("transfer:progress", view)
+				a.emit("transfer:list", a.ActiveTransfers())
+			},
+			func(offer protocol.TransferOffer) {
+				a.emit("transfer:offer", offer)
+				a.emit("transfer:offers", a.PendingTransferOffers())
+			},
+			func(evt protocol.ShelfSyncEvent) {
+				a.mu.Lock()
+				a.shelfHostOnly = evt.HostOnly
+				a.mu.Unlock()
+				items := evt.Items
+				if items == nil {
+					items = []protocol.ShelfItem{}
+				}
+				a.emit("shelf:sync", ShelfStateView{
+					HostOnly: evt.HostOnly,
+					Items:    items,
+				})
+			},
+			func(req protocol.ShelfPullRequest) {
+				a.emit("shelf:pull-request", req)
+			},
+		),
+		agent.WithVoiceCallbacks(
+			a.handleRoomVoiceRoster,
+			a.handleRoomVoiceRoute,
+			a.handleRoomVoiceKey,
+		),
+		agent.WithOnVoiceJoined(a.handleRoomVoiceJoined),
+		agent.WithOnSignalingError(a.handleRoomSignalingError),
+		agent.WithOnRoomClosed(func(roomCode string) {
+			a.handleRoomVoiceSurvival(roomCode)
 		}),
 		agent.WithOnReady(func(resp protocol.RoomJoinedResponse) {
 			a.mu.Lock()
@@ -687,10 +762,15 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		<-telemetryExit
 
 		a.mu.Lock()
+		a.runCtx = nil
 		a.cancel = nil
 		a.done = nil
 		a.bind = nil
 		a.engine = nil
+		a.agentSig = nil
+		a.shortcutMgr = nil
+		a.transferMgr = nil
+		a.shelfHostOnly = false
 		a.localPeerID = 0
 		a.roster = nil
 		a.prevStats = nil
@@ -705,7 +785,16 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		}
 		status := a.status
 		a.mu.Unlock()
+
+		// Cleanly tear down any in-room voice session that was NOT handed off to standalone survival.
+		if a.voice != nil && a.voice.shouldLeaveOnRoomExit() {
+			_ = a.LeaveVoiceChannel()
+		}
+
 		a.emit("agent:members", []MemberView{})
+		a.emit("shelf:sync", ShelfStateView{Items: []protocol.ShelfItem{}})
+		a.emit("transfer:list", []transfer.TransferView{})
+		a.emit("shortcut:list", []ShortcutView{})
 		a.emit("agent:state", status)
 		exit := ExitEvent{}
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {

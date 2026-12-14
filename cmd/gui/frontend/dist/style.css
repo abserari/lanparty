@@ -1427,3 +1427,572 @@ tbody tr[data-room]:hover {
   .sidebar-footer { grid-template-columns: 1fr auto; align-items: center; }
   .form-grid.two, .form-grid.three { grid-template-columns: 1fr; }
 }
+
+
+/* === KOOK-Grade Voice Dock, Lobby Voice Channels, Shared Shelf & Transfer Queue === */
+.btn-xs {
+  padding: 4px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+}
+
+.voice-dock-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px;
+  margin-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.voice-dock-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.voice-dock-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-route-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.voice-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.voice-badge.host-lan,
+.voice-badge.host-p2p {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: rgb(16 185 129 / 28%);
+}
+
+.voice-badge.host-relay {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-color: rgb(245 158 11 / 32%);
+}
+
+.voice-badge.vps-sfu {
+  background: rgb(249 115 22 / 14%);
+  color: #fb923c;
+  border-color: rgb(249 115 22 / 35%);
+}
+
+.voice-badge.disconnected {
+  background: var(--hub-soft);
+  color: var(--text-muted);
+  border-color: var(--border);
+}
+
+.voice-rtt {
+  font-size: 10.5px;
+}
+
+.voice-dock-detail {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.voice-meter-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.voice-meter-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 80ms linear;
+}
+
+.voice-meter-fill.speaking {
+  background: var(--ok);
+}
+
+.voice-dock-controls {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+.voice-channels-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+
+.voice-channel-card {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.voice-channel-card.active {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.voice-channel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.voice-channel-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.voice-channel-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.voice-member-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.voice-member-dot.speaking {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  box-shadow: 0 0 0 2px rgb(16 185 129 / 22%);
+}
+
+.voice-member-dot.muted {
+  opacity: 0.65;
+}
+
+.inline-vol-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.inline-vol-slider {
+  width: 78px;
+  height: 4px;
+  accent-color: var(--accent);
+}
+
+.inline-vol-pct {
+  font-size: 10px;
+  min-width: 30px;
+}
+
+.danger-mini {
+  color: var(--danger) !important;
+  border-color: rgb(239 68 68 / 40%) !important;
+}
+
+.voice-route-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+
+.vad-meter-wrap {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  margin-bottom: 6px;
+}
+
+.vad-meter-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 70ms linear;
+}
+
+.vad-meter-fill.speaking {
+  background: var(--ok);
+}
+
+.vad-threshold-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--warn);
+}
+
+.voice-toggles-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.switch-row.compact {
+  padding: 8px 10px;
+  margin: 0;
+}
+
+.legend-line.shortcut {
+  background: repeating-linear-gradient(90deg, #22d3ee 0 4px, transparent 4px 7px);
+}
+
+/* Room Shared Shelf & Transfer Queue Workbench */
+.collab-head {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.collab-tabs {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.collab-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.collab-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.collab-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.collab-body {
+  padding-top: 4px;
+}
+
+.shelf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.shelf-card {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shelf-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shelf-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.shelf-cat-pill {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.shelf-owner {
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.shelf-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.shelf-note {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.shelf-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.transfer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.transfer-row {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.transfer-row-top,
+.transfer-row-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.transfer-title,
+.transfer-badges,
+.transfer-ctrls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.transfer-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.transfer-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 150ms ease;
+}
+
+.transfer-bar-fill.done {
+  background: var(--ok);
+}
+
+.transfer-bar-fill.err {
+  background: var(--danger);
+}
+
+.transfer-warn {
+  font-size: 11px;
+  color: var(--warn);
+}
+
+.transfer-err {
+  font-size: 11px;
+  color: var(--danger);
+}
+
+/* Cyan Shortcut Direct Route Badge */
+.path-tag.shortcut-tag {
+  color: #22d3ee;
+  background: rgb(34 211 238 / 12%);
+  border-color: rgb(34 211 238 / 38%);
+}
+
+:root[data-theme="light"] .path-tag.shortcut-tag {
+  color: #0891b2;
+  background: rgb(8 145 178 / 10%);
+  border-color: rgb(8 145 178 / 34%);
+}
+
+/* Select & Number Inputs inside Modals and Toolbars */
+select,
+input[type="number"] {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text);
+  padding: 6px 9px;
+  font: 12.5px/1.35 var(--font-sans);
+  outline: none;
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+
+select:focus,
+input[type="number"]:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Compact Voice Channel Active Members Drawer (visible in Lobby & Room when connected) */
+.voice-active-members {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.voice-active-members[hidden] {
+  display: none;
+}
+
+.voice-active-members-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.voice-active-members-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+}
+
+.voice-active-member-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.voice-active-member-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.voice-active-member-name {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-active-member-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.voice-lock-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+/* Transfer Queue Toolbar */
+.transfer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+}
+
+
+/* Prevent long <select> options from overflowing 2-column modal grids & ensure full member table visibility at 1160-1280px */
+.field select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 1360px) {
+  .live-grid {
+    grid-template-columns: 1fr;
+  }
+}

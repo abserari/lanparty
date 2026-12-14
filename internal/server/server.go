@@ -23,11 +23,13 @@ type Server struct {
 	cfg       Config
 	startedAt time.Time
 	lobby     *Lobby
+	voice     *voiceManager
 	relay     *RelayServer
 	echo2     *RelayServer // optional secondary UDP Echo port for dual-port symmetric NAT detection
 	hub       *signalingHub
 
-	activeWS atomic.Int64
+	activeWS           atomic.Int64
+	voiceSurvivalGrace time.Duration
 
 	timersMu    sync.Mutex
 	nextTimerID uint64
@@ -43,17 +45,23 @@ func New(cfg Config) *Server {
 	if cfg.MaxWSConns <= 0 {
 		cfg.MaxWSConns = DefaultMaxWSConns
 	}
+	if cfg.VoiceMaxMembers <= 0 {
+		cfg.VoiceMaxMembers = DefaultVoiceMaxMembers
+	}
 	relay := NewRelayServer(cfg.UDPAddr)
 	relay.SetLimits(cfg.RelayMaxPPS, cfg.RelayMaxBytesPerSec)
+	relay.SetVoiceLimits(cfg.VoiceMaxPPS, cfg.VoiceMaxBytesPerSec)
 	lobby := NewLobby(cfg.GroupSecret, cfg.MaxPlayers)
 	lobby.SetMaxRooms(cfg.MaxRooms)
 	return &Server{
-		cfg:         cfg,
-		startedAt:   time.Now(),
-		lobby:       lobby,
-		relay:       relay,
-		hub:         newSignalingHub(),
-		graceTimers: make(map[uint64]*time.Timer),
+		cfg:                cfg,
+		startedAt:          time.Now(),
+		lobby:              lobby,
+		voice:              newVoiceManager(cfg.VoiceMaxMembers),
+		relay:              relay,
+		hub:                newSignalingHub(),
+		voiceSurvivalGrace: defaultVoiceSurvivalGrace,
+		graceTimers:        make(map[uint64]*time.Timer),
 	}
 }
 
@@ -63,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/api/info", s.handleInfo)
 	mux.HandleFunc("/api/rooms", s.handleListRooms)
+	mux.HandleFunc("/api/voice-channels", s.handleListVoiceChannels)
 	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/ws", s.handleSignalingWS)
 	return mux
@@ -309,14 +318,23 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rooms, players := s.lobby.Stats()
+	shelfItems := s.lobby.ShelfItemCount()
+	voiceChannels, voiceMembers := s.voice.stats()
 	rs := s.relay.Stats()
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"uptime_seconds":             int64(time.Since(s.startedAt).Seconds()),
 		"active_rooms":               rooms,
 		"active_players":             players,
+		"active_voice_channels":      voiceChannels,
+		"active_voice_members":       voiceMembers,
+		"active_shelf_items":         shelfItems,
 		"relay_active_sessions":      rs.ActiveSessions,
 		"relay_forwarded_packets":    rs.ForwardedPackets,
 		"relay_forwarded_bytes":      rs.ForwardedBytes,
 		"relay_dropped_rate_limited": rs.DroppedRateLimited,
+		"voice_active_sessions":      rs.VoiceActiveSessions,
+		"voice_forwarded_packets":    rs.VoiceForwardedPackets,
+		"voice_forwarded_bytes":      rs.VoiceForwardedBytes,
+		"voice_dropped_rate_limited": rs.VoiceDroppedRateLimited,
 	})
 }

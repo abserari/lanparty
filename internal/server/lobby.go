@@ -29,6 +29,15 @@ var (
 	ErrInvalidInput       = errors.New("invalid request field")
 	ErrDuplicatePubKey    = errors.New("wireguard public key already in room")
 	ErrInvalidResumeToken = errors.New("invalid or expired resume token")
+	ErrForbidden          = errors.New("forbidden")
+	ErrShelfFull          = errors.New("room shelf is full")
+	ErrShelfItemNotFound  = errors.New("shelf item not found")
+	ErrChannelNotFound    = errors.New("voice channel not found")
+	ErrChannelFull        = errors.New("voice channel is full")
+	ErrTooManyChannels    = errors.New("voice channel limit reached")
+	ErrPeerNotFound       = errors.New("target peer not found in room")
+	ErrNotInRoom          = errors.New("not in a room")
+	ErrNotInVoice         = errors.New("not in a voice channel")
 )
 
 const (
@@ -77,9 +86,11 @@ type Room struct {
 	MaxPlayers int
 	CreatedAt  time.Time
 
-	Host    *Member
-	Members map[uint64]*Member // keyed by PeerID
-	UsedIPs map[byte]bool      // last octet in 10.10.0.x (1 = host, 2..254 = guests)
+	Host          *Member
+	Members       map[uint64]*Member             // keyed by PeerID
+	UsedIPs       map[byte]bool                  // last octet in 10.10.0.x (1 = host, 2..254 = guests)
+	Shelf         map[string]*protocol.ShelfItem // keyed by ShareID
+	ShelfHostOnly bool
 }
 
 // Lobby manages active rooms in memory. Rooms are automatically torn down
@@ -181,6 +192,7 @@ func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, 
 			Host:       member,
 			Members:    map[uint64]*Member{member.PeerID: member},
 			UsedIPs:    map[byte]bool{1: true},
+			Shelf:      make(map[string]*protocol.ShelfItem),
 		}
 		l.rooms[req.RoomCode] = room
 		return cloneMember(member), nil, false, nil
@@ -329,6 +341,14 @@ func (l *Lobby) UpdateEndpoints(roomCode string, peerID uint64, eps protocol.End
 func validateJoinRequest(req *protocol.JoinRoomRequest) error {
 	if len([]rune(req.RoomCode)) > maxRoomCodeLen {
 		return fmt.Errorf("%w: room_code exceeds %d chars", ErrInvalidInput, maxRoomCodeLen)
+	}
+	if strings.HasPrefix(req.RoomCode, lobbyChannelPrefix) {
+		return fmt.Errorf("%w: room_code must not start with %q", ErrInvalidInput, lobbyChannelPrefix)
+	}
+	for _, r := range req.RoomCode {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("%w: room_code must not contain whitespace or control characters", ErrInvalidInput)
+		}
 	}
 	if len([]rune(req.PlayerName)) > maxPlayerNameLen {
 		return fmt.Errorf("%w: player_name exceeds %d chars", ErrInvalidInput, maxPlayerNameLen)
@@ -587,6 +607,46 @@ func (l *Lobby) ListRooms(groupSecret string) ([]protocol.RoomSummary, error) {
 		})
 	}
 	return summaries, nil
+}
+
+// MemberPair returns cloned snapshots of two members if both belong to roomCode.
+func (l *Lobby) MemberPair(roomCode string, peerA, peerB uint64) (*Member, *Member, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return nil, nil, false
+	}
+	ma, okA := room.Members[peerA]
+	mb, okB := room.Members[peerB]
+	if !okA || !okB {
+		return nil, nil, false
+	}
+	return cloneMember(ma), cloneMember(mb), true
+}
+
+// RoomSnapshot returns lightweight metadata for an active game room.
+func (l *Lobby) RoomSnapshot(roomCode string) (exists bool, roomID uint64, hasPassword bool, title string, maxPlayers int, hostOnline bool, hostVirtIP string) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	room, ok := l.rooms[roomCode]
+	if !ok {
+		return false, 0, false, "", 0, false, ""
+	}
+	title = room.Title
+	if title == "" {
+		title = room.Game
+	}
+	if title == "" {
+		title = room.Code
+	}
+	if room.Host != nil {
+		hostOnline = !room.Host.Disconnected
+		hostVirtIP = room.Host.VirtualIP
+	}
+	return true, room.ID, room.Password != "", title, room.MaxPlayers, hostOnline, hostVirtIP
 }
 
 func memberSortLess(a, b *Member) bool {

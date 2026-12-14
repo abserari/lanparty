@@ -19,10 +19,14 @@ var errTruncatedUDP = errors.New("truncated UDP datagram")
 
 // RelayStats summarizes live UDP relay throughput and abuse-protection metrics.
 type RelayStats struct {
-	ActiveSessions     int    `json:"relay_active_sessions"`
-	ForwardedPackets   uint64 `json:"relay_forwarded_packets"`
-	ForwardedBytes     uint64 `json:"relay_forwarded_bytes"`
-	DroppedRateLimited uint64 `json:"relay_dropped_rate_limited"`
+	ActiveSessions          int    `json:"relay_active_sessions"`
+	ForwardedPackets        uint64 `json:"relay_forwarded_packets"`
+	ForwardedBytes          uint64 `json:"relay_forwarded_bytes"`
+	DroppedRateLimited      uint64 `json:"relay_dropped_rate_limited"`
+	VoiceActiveSessions     int    `json:"voice_active_sessions"`
+	VoiceForwardedPackets   uint64 `json:"voice_forwarded_packets"`
+	VoiceForwardedBytes     uint64 `json:"voice_forwarded_bytes"`
+	VoiceDroppedRateLimited uint64 `json:"voice_dropped_rate_limited"`
 }
 
 // RelaySession tracks an authorized peer's current public UDP address and rate-limit bucket.
@@ -37,6 +41,26 @@ type RelaySession struct {
 	lastRefill time.Time
 	pktTokens  float64
 	byteTokens float64
+}
+
+// voiceSession tracks an authorized peer in a VPS voice SFU channel with an
+// independent rate-limit bucket so bulk relay throttling never degrades voice.
+type voiceSession struct {
+	PeerID       uint64
+	SessionToken uint64
+	ChannelID    uint64
+	Addr         *net.UDPAddr
+	path         udpPacketPath
+	writeOOB     []byte
+
+	lastRefill time.Time
+	pktTokens  float64
+	byteTokens float64
+}
+
+type voiceTarget struct {
+	addr *net.UDPAddr
+	oob  []byte
 }
 
 type udpPacketPath struct {
@@ -60,15 +84,19 @@ type echoBucket struct {
 	tokens     float64
 }
 
-// RelayServer handles lightweight endpoint reflection (Echo/STUN-like) and
-// authenticated end-to-end encrypted WireGuard packet forwarding when P2P fails.
+// RelayServer handles lightweight endpoint reflection (Echo/STUN-like),
+// authenticated end-to-end encrypted WireGuard packet forwarding when P2P fails,
+// and end-to-end encrypted VPS voice SFU fan-out.
 type RelayServer struct {
 	addr string
 
-	forwardedPackets atomic.Uint64
-	forwardedBytes   atomic.Uint64
-	droppedRateLimit atomic.Uint64
-	droppedEchoLimit atomic.Uint64
+	forwardedPackets      atomic.Uint64
+	forwardedBytes        atomic.Uint64
+	droppedRateLimit      atomic.Uint64
+	droppedEchoLimit      atomic.Uint64
+	voiceForwardedPackets atomic.Uint64
+	voiceForwardedBytes   atomic.Uint64
+	voiceDroppedRateLimit atomic.Uint64
 
 	mu             sync.RWMutex
 	bound          string
@@ -78,23 +106,44 @@ type RelayServer struct {
 	byPeerID       map[uint64]*RelaySession
 	byRoom         map[string]map[uint64]*RelaySession
 
+	voiceMaxPPS     int
+	voiceMaxBPS     int
+	voiceByToken    map[uint64]*voiceSession
+	voiceByPeer     map[uint64]*voiceSession
+	voiceChannels   map[uint64]map[uint64]*voiceSession
+	voiceChanEgress map[uint64]*echoBucket // per-channel outbound egress byte limiter
+
 	echoMu           sync.Mutex
 	echoPerIPRate    int
 	echoGlobalRate   int
 	echoGlobalBucket echoBucket
 	echoIPBuckets    map[string]*echoBucket
+	echoLastPrune    time.Time
 }
+
+const (
+	maxEchoIPBuckets       = 4096
+	echoPruneMinInterval   = 5 * time.Second
+	maxVoiceUDPPacketBytes = protocol.VoiceHeaderSize + 1500
+	voiceChannelEgressBPS  = 2 * 1024 * 1024 // 2 MiB/s per voice channel egress cap
+)
 
 // NewRelayServer constructs a UDP relay & address reflection service.
 func NewRelayServer(addr string) *RelayServer {
 	return &RelayServer{
-		addr:           addr,
-		byToken:        make(map[uint64]*RelaySession),
-		byPeerID:       make(map[uint64]*RelaySession),
-		byRoom:         make(map[string]map[uint64]*RelaySession),
-		echoPerIPRate:  DefaultEchoMaxPPSPerIP,
-		echoGlobalRate: DefaultEchoMaxPPSGlobal,
-		echoIPBuckets:  make(map[string]*echoBucket),
+		addr:            addr,
+		byToken:         make(map[uint64]*RelaySession),
+		byPeerID:        make(map[uint64]*RelaySession),
+		byRoom:          make(map[string]map[uint64]*RelaySession),
+		voiceMaxPPS:     DefaultVoiceMaxPPS,
+		voiceMaxBPS:     DefaultVoiceMaxBytesPerSec,
+		voiceByToken:    make(map[uint64]*voiceSession),
+		voiceByPeer:     make(map[uint64]*voiceSession),
+		voiceChannels:   make(map[uint64]map[uint64]*voiceSession),
+		voiceChanEgress: make(map[uint64]*echoBucket),
+		echoPerIPRate:   DefaultEchoMaxPPSPerIP,
+		echoGlobalRate:  DefaultEchoMaxPPSGlobal,
+		echoIPBuckets:   make(map[string]*echoBucket),
 	}
 }
 
@@ -104,6 +153,15 @@ func (r *RelayServer) SetLimits(maxPPS, maxBytesPerSec int) {
 	r.mu.Lock()
 	r.maxPPS = maxPPS
 	r.maxBytesPerSec = maxBytesPerSec
+	r.mu.Unlock()
+}
+
+// SetVoiceLimits configures independent per-peer voice SFU packet/sec and byte/sec limits.
+// Passing <= 0 disables the respective limit.
+func (r *RelayServer) SetVoiceLimits(maxPPS, maxBytesPerSec int) {
+	r.mu.Lock()
+	r.voiceMaxPPS = maxPPS
+	r.voiceMaxBPS = maxBytesPerSec
 	r.mu.Unlock()
 }
 
@@ -143,17 +201,21 @@ func (r *RelayServer) allowEcho(ip net.IP, now time.Time) bool {
 	var ipBucket *echoBucket
 	if r.echoPerIPRate > 0 && ip != nil {
 		key := ip.String()
-		if len(r.echoIPBuckets) > 2048 {
+		if len(r.echoIPBuckets) > 2048 && (r.echoLastPrune.IsZero() || now.Sub(r.echoLastPrune) >= echoPruneMinInterval) {
 			cutoff := now.Add(-30 * time.Second)
 			for k, b := range r.echoIPBuckets {
 				if b.lastRefill.Before(cutoff) {
 					delete(r.echoIPBuckets, k)
 				}
 			}
+			r.echoLastPrune = now
 		}
 		burst := float64(r.echoPerIPRate)
 		b, ok := r.echoIPBuckets[key]
 		if !ok {
+			if len(r.echoIPBuckets) >= maxEchoIPBuckets {
+				return false
+			}
 			b = &echoBucket{lastRefill: now, tokens: burst}
 			r.echoIPBuckets[key] = b
 		} else {
@@ -200,12 +262,17 @@ func (r *RelayServer) ForwardedPackets() uint64 {
 func (r *RelayServer) Stats() RelayStats {
 	r.mu.RLock()
 	active := len(r.byPeerID)
+	voiceActive := len(r.voiceByPeer)
 	r.mu.RUnlock()
 	return RelayStats{
-		ActiveSessions:     active,
-		ForwardedPackets:   r.forwardedPackets.Load(),
-		ForwardedBytes:     r.forwardedBytes.Load(),
-		DroppedRateLimited: r.droppedRateLimit.Load(),
+		ActiveSessions:          active,
+		ForwardedPackets:        r.forwardedPackets.Load(),
+		ForwardedBytes:          r.forwardedBytes.Load(),
+		DroppedRateLimited:      r.droppedRateLimit.Load(),
+		VoiceActiveSessions:     voiceActive,
+		VoiceForwardedPackets:   r.voiceForwardedPackets.Load(),
+		VoiceForwardedBytes:     r.voiceForwardedBytes.Load(),
+		VoiceDroppedRateLimited: r.voiceDroppedRateLimit.Load(),
 	}
 }
 
@@ -306,6 +373,107 @@ func (r *RelayServer) UnregisterRoom(roomCode string) {
 	delete(r.byRoom, roomCode)
 }
 
+// VoiceForwardedPackets returns the total number of voice datagrams fanned out by the VPS SFU.
+func (r *RelayServer) VoiceForwardedPackets() uint64 {
+	return r.voiceForwardedPackets.Load()
+}
+
+func (r *RelayServer) removeVoiceSessionLocked(sess *voiceSession) {
+	if sess == nil {
+		return
+	}
+	if cur, ok := r.voiceByToken[sess.SessionToken]; ok && cur == sess {
+		delete(r.voiceByToken, sess.SessionToken)
+	}
+	if cur, ok := r.voiceByPeer[sess.PeerID]; ok && cur == sess {
+		delete(r.voiceByPeer, sess.PeerID)
+	}
+	if ch := r.voiceChannels[sess.ChannelID]; ch != nil {
+		if cur, ok := ch[sess.PeerID]; ok && cur == sess {
+			delete(ch, sess.PeerID)
+		}
+		if len(ch) == 0 {
+			delete(r.voiceChannels, sess.ChannelID)
+			delete(r.voiceChanEgress, sess.ChannelID)
+		}
+	}
+}
+
+// RegisterVoiceSession authorizes a peer to participate in a VPS voice SFU channel.
+// Voice sessions are tracked independently from game-room relay sessions so lobby-only
+// voice clients and surviving voice channels after game-room close continue uninterrupted.
+func (r *RelayServer) RegisterVoiceSession(channelID, peerID, token uint64) {
+	if channelID == 0 || peerID == 0 || token == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var (
+		prevAddr *net.UDPAddr
+		prevPath udpPacketPath
+		prevOOB  []byte
+	)
+	if existing, ok := r.voiceByPeer[peerID]; ok {
+		if existing.ChannelID == channelID && existing.SessionToken == token {
+			return
+		}
+		prevAddr = existing.Addr
+		prevPath = existing.path
+		prevOOB = existing.writeOOB
+		r.removeVoiceSessionLocked(existing)
+	}
+	if oldTok, ok := r.voiceByToken[token]; ok {
+		r.removeVoiceSessionLocked(oldTok)
+	}
+	if prevAddr == nil {
+		if rs, ok := r.byPeerID[peerID]; ok && rs.Addr != nil {
+			prevAddr = rs.Addr
+			prevPath = rs.path
+			prevOOB = rs.writeOOB
+		}
+	}
+
+	sess := &voiceSession{
+		PeerID:       peerID,
+		SessionToken: token,
+		ChannelID:    channelID,
+		Addr:         prevAddr,
+		path:         prevPath,
+		writeOOB:     prevOOB,
+	}
+	r.voiceByToken[token] = sess
+	r.voiceByPeer[peerID] = sess
+	ch := r.voiceChannels[channelID]
+	if ch == nil {
+		ch = make(map[uint64]*voiceSession)
+		r.voiceChannels[channelID] = ch
+	}
+	ch[peerID] = sess
+}
+
+// UnregisterVoiceSession revokes a peer's VPS voice SFU session for channelID.
+func (r *RelayServer) UnregisterVoiceSession(channelID, peerID uint64) {
+	r.UnregisterVoiceSessionToken(channelID, peerID, 0)
+}
+
+// UnregisterVoiceSessionToken revokes a peer's VPS voice SFU session only when
+// expectedToken is zero or matches the registered session's token.
+func (r *RelayServer) UnregisterVoiceSessionToken(channelID, peerID, expectedToken uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ch := r.voiceChannels[channelID]
+	if ch == nil {
+		return
+	}
+	if sess, ok := ch[peerID]; ok {
+		if expectedToken != 0 && sess.SessionToken != expectedToken {
+			return
+		}
+		r.removeVoiceSessionLocked(sess)
+	}
+}
+
 // Listen binds the UDP socket without blocking so callers can inspect BoundAddr
 // before starting Serve.
 func (r *RelayServer) Listen() (*net.UDPConn, error) {
@@ -390,6 +558,12 @@ func (r *RelayServer) handlePacket(conn *net.UDPConn, src *net.UDPAddr, path udp
 
 	case protocol.PacketRelayData:
 		r.forwardRelay(conn, src, path, pkt)
+
+	case protocol.PacketVoicePing:
+		r.handleVoicePing(conn, src, path, pkt)
+
+	case protocol.PacketVoiceData:
+		r.forwardVoice(conn, src, path, pkt)
 
 	default:
 		// Drop unrecognized or unauthenticated traffic silently.
@@ -514,5 +688,216 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udp
 	if _, err := writeUDPPacketOOB(conn, pkt, targetAddr, targetOOB); err != nil {
 		r.forwardedPackets.Add(^uint64(0))
 		r.forwardedBytes.Add(^uint64(payloadBytes - 1))
+	}
+}
+
+func (r *RelayServer) allowVoiceLocked(sess *voiceSession, pktBytes int, now time.Time) bool {
+	if r.voiceMaxPPS <= 0 && r.voiceMaxBPS <= 0 {
+		return true
+	}
+	if sess.lastRefill.IsZero() {
+		sess.lastRefill = now
+		if r.voiceMaxPPS > 0 {
+			sess.pktTokens = float64(r.voiceMaxPPS)
+		}
+		if r.voiceMaxBPS > 0 {
+			burstBytes := float64(r.voiceMaxBPS)
+			if burstBytes < 4096 {
+				burstBytes = 4096
+			}
+			sess.byteTokens = burstBytes
+		}
+	} else {
+		elapsed := now.Sub(sess.lastRefill).Seconds()
+		if elapsed > 0 {
+			if r.voiceMaxPPS > 0 {
+				maxP := float64(r.voiceMaxPPS)
+				sess.pktTokens += elapsed * maxP
+				if sess.pktTokens > maxP {
+					sess.pktTokens = maxP
+				}
+			}
+			if r.voiceMaxBPS > 0 {
+				maxB := float64(r.voiceMaxBPS)
+				burstB := maxB
+				if burstB < 4096 {
+					burstB = 4096
+				}
+				sess.byteTokens += elapsed * maxB
+				if sess.byteTokens > burstB {
+					sess.byteTokens = burstB
+				}
+			}
+			sess.lastRefill = now
+		}
+	}
+
+	if r.voiceMaxPPS > 0 && sess.pktTokens < 1 {
+		return false
+	}
+	if r.voiceMaxBPS > 0 && sess.byteTokens < float64(pktBytes) {
+		return false
+	}
+	if r.voiceMaxPPS > 0 {
+		sess.pktTokens -= 1
+	}
+	if r.voiceMaxBPS > 0 {
+		sess.byteTokens -= float64(pktBytes)
+	}
+	return true
+}
+
+func (r *RelayServer) allowVoiceChannelEgressLocked(channelID uint64, egressBytes int, now time.Time) bool {
+	if egressBytes <= 0 {
+		return true
+	}
+	if r.voiceChanEgress == nil {
+		r.voiceChanEgress = make(map[uint64]*echoBucket)
+	}
+	burst := float64(voiceChannelEgressBPS)
+	b, ok := r.voiceChanEgress[channelID]
+	if !ok {
+		b = &echoBucket{lastRefill: now, tokens: burst}
+		r.voiceChanEgress[channelID] = b
+	} else {
+		elapsed := now.Sub(b.lastRefill).Seconds()
+		if elapsed > 0 {
+			b.tokens += elapsed * burst
+			if b.tokens > burst {
+				b.tokens = burst
+			}
+			b.lastRefill = now
+		}
+	}
+	if b.tokens < float64(egressBytes) {
+		return false
+	}
+	b.tokens -= float64(egressBytes)
+	return true
+}
+
+func (r *RelayServer) handleVoicePing(conn *net.UDPConn, src *net.UDPAddr, path udpPacketPath, pkt []byte) {
+	frame, err := protocol.DecodeVoicePingFrame(pkt)
+	if err != nil || frame.IsPong {
+		return
+	}
+
+	now := time.Now()
+	r.mu.Lock()
+	sess, ok := r.voiceByToken[frame.SessionToken]
+	if !ok || (frame.ChannelID != 0 && sess.ChannelID != frame.ChannelID) {
+		r.mu.Unlock()
+		return
+	}
+	if !r.allowVoiceLocked(sess, len(pkt), now) {
+		r.mu.Unlock()
+		r.voiceDroppedRateLimit.Add(1)
+		return
+	}
+	pathChanged := !sameUDPPath(sess.path, path) || sess.Addr == nil || !sess.Addr.IP.Equal(src.IP)
+	sess.Addr = src
+	if pathChanged {
+		sess.path = path
+		sess.writeOOB = udpPathControlMessage(src, path)
+	}
+	peerID := sess.PeerID
+	chanID := sess.ChannelID
+	oob := sess.writeOOB
+	r.mu.Unlock()
+
+	pong := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+		IsPong:       true,
+		SessionToken: 0,
+		ChannelID:    chanID,
+		SenderPeerID: peerID,
+		Nonce:        frame.Nonce,
+		Timestamp:    frame.Timestamp,
+	})
+	_, _ = writeUDPPacketOOB(conn, pong, src, oob)
+}
+
+func (r *RelayServer) forwardVoice(conn *net.UDPConn, src *net.UDPAddr, path udpPacketPath, pkt []byte) {
+	if len(pkt) < protocol.VoiceHeaderSize || len(pkt) > maxVoiceUDPPacketBytes || pkt[0] != protocol.CustomMagic || pkt[1] != protocol.FrameVoiceData {
+		return
+	}
+	sessionToken := binary.BigEndian.Uint64(pkt[2:10])
+	channelID := binary.BigEndian.Uint64(pkt[10:18])
+	payloadLen := len(pkt) - protocol.VoiceHeaderSize
+
+	now := time.Now()
+	var targetBuf [16]voiceTarget
+	targets := targetBuf[:0]
+
+	r.mu.Lock()
+	sender, ok := r.voiceByToken[sessionToken]
+	if !ok || sender.ChannelID != channelID {
+		r.mu.Unlock()
+		return
+	}
+
+	pathChanged := !sameUDPPath(sender.path, path) || sender.Addr == nil || !sender.Addr.IP.Equal(src.IP)
+	sender.Addr = src
+	if pathChanged {
+		sender.path = path
+		sender.writeOOB = udpPathControlMessage(src, path)
+	}
+
+	if payloadLen == 0 {
+		r.mu.Unlock()
+		return
+	}
+
+	if !r.allowVoiceLocked(sender, len(pkt), now) {
+		r.mu.Unlock()
+		r.voiceDroppedRateLimit.Add(1)
+		return
+	}
+
+	senderPeerID := sender.PeerID
+	if ch := r.voiceChannels[channelID]; len(ch) > 1 {
+		for pid, peer := range ch {
+			if pid == senderPeerID || peer.Addr == nil {
+				continue
+			}
+			// Deduplicate identical destination IP:port to prevent multi-token UDP amplification to a single victim.
+			dup := false
+			for _, existing := range targets {
+				if existing.addr.Port == peer.Addr.Port && existing.addr.IP.Equal(peer.Addr.IP) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			targets = append(targets, voiceTarget{
+				addr: peer.Addr,
+				oob:  peer.writeOOB,
+			})
+		}
+	}
+	if len(targets) > 0 && !r.allowVoiceChannelEgressLocked(channelID, len(pkt)*len(targets), now) {
+		r.mu.Unlock()
+		r.voiceDroppedRateLimit.Add(1)
+		return
+	}
+	r.mu.Unlock()
+
+	if len(targets) == 0 {
+		return
+	}
+
+	// Scrub sender's secret SessionToken and stamp the authenticated SenderPeerID
+	// in place so peers cannot spoof another speaker's identity; ciphertext payload
+	// is fanned out verbatim with zero decryption.
+	binary.BigEndian.PutUint64(pkt[2:10], 0)
+	binary.BigEndian.PutUint64(pkt[18:26], senderPeerID)
+
+	pktBytes := uint64(len(pkt))
+	for _, t := range targets {
+		if _, err := writeUDPPacketOOB(conn, pkt, t.addr, t.oob); err == nil {
+			r.voiceForwardedPackets.Add(1)
+			r.voiceForwardedBytes.Add(pktBytes)
+		}
 	}
 }

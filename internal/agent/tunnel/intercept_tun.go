@@ -68,9 +68,11 @@ type InterceptTUN struct {
 	subnet  *net.IPNet
 	isHost  bool
 
-	toWG   chan tunPacket
-	closed chan struct{}
-	once   sync.Once
+	toWGHigh          chan tunPacket
+	toWG              chan tunPacket
+	voicePriorityPort atomic.Uint32
+	closed            chan struct{}
+	once              sync.Once
 
 	mu      sync.RWMutex
 	peerIPs map[string]net.IP // keyed by base64 public key
@@ -84,7 +86,8 @@ type InterceptTUN struct {
 	hostL3ForwardedCnt atomic.Uint64
 }
 
-// NewInterceptTUN wraps inner with LAN broadcast fan-out and optional Host L3 forwarding.
+// NewInterceptTUN wraps inner with LAN broadcast fan-out, optional Host L3 forwarding,
+// and strict-priority P0 QoS scheduling for voice UDP frames and ICMP diagnostics.
 func NewInterceptTUN(inner tun.Device, virtualIP, subnetCIDR string, isHost bool) *InterceptTUN {
 	localIP := net.ParseIP(virtualIP).To4()
 	_, subnet, _ := net.ParseCIDR(subnetCIDR)
@@ -94,14 +97,23 @@ func NewInterceptTUN(inner tun.Device, virtualIP, subnetCIDR string, isHost bool
 		localIP:     localIP,
 		subnet:      subnet,
 		isHost:      isHost,
+		toWGHigh:    make(chan tunPacket, 256),
 		toWG:        make(chan tunPacket, 512),
 		closed:      make(chan struct{}),
 		peerIPs:     make(map[string]net.IP),
 		pingWaiters: make(map[uint16]chan time.Time),
 	}
+	it.voicePriorityPort.Store(48100)
 
 	go it.pumpInner()
 	return it
+}
+
+// SetVoicePriorityPort updates the UDP port given strict P0 priority over bulk TCP traffic.
+func (it *InterceptTUN) SetVoicePriorityPort(port uint16) {
+	if port > 0 {
+		it.voicePriorityPort.Store(uint32(port))
+	}
 }
 
 // PingVirtualIP sends count encrypted ICMP Echo Requests through the live WireGuard
@@ -339,17 +351,51 @@ func (it *InterceptTUN) wrapAndSendBroadcast(innerBroadcast []byte, excludeIP ne
 	}
 }
 
+func (it *InterceptTUN) isHighPriorityPacket(pkt []byte) bool {
+	if len(pkt) < 20 || (pkt[0]>>4) != 4 {
+		return false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl {
+		return false
+	}
+	proto := pkt[9]
+	if proto == 1 { // ICMP ping diagnostics
+		return true
+	}
+	if proto == 17 && len(pkt) >= ihl+4 { // UDP (only inspect ports on first/unfragmented packet)
+		fragOffset := uint16(pkt[6]&0x1F)<<8 | uint16(pkt[7])
+		if fragOffset != 0 {
+			return false
+		}
+		srcPort := uint16(pkt[ihl])<<8 | uint16(pkt[ihl+1])
+		dstPort := uint16(pkt[ihl+2])<<8 | uint16(pkt[ihl+3])
+		vPort := uint16(it.voicePriorityPort.Load())
+		if vPort > 0 && (srcPort == vPort || dstPort == vPort) {
+			return true
+		}
+		if dstPort == BroadcastTunnelPort || srcPort == BroadcastTunnelPort {
+			return true
+		}
+	}
+	return false
+}
+
 func (it *InterceptTUN) enqueueToWG(pkt []byte) {
 	it.enqueuePacket(tunPacket{data: pkt})
 }
 
 func (it *InterceptTUN) enqueuePacket(pkt tunPacket) {
+	ch := it.toWG
+	if it.isHighPriorityPacket(pkt.data) {
+		ch = it.toWGHigh
+	}
 	select {
 	case <-it.closed:
 		pkt.release()
-	case it.toWG <- pkt:
+	case ch <- pkt:
 	default:
-		// Drop if queue is temporarily full to avoid head-of-line blocking real-time game traffic.
+		// Drop if queue is temporarily full to avoid head-of-line blocking real-time traffic.
 		pkt.release()
 	}
 }
@@ -358,6 +404,8 @@ func (it *InterceptTUN) File() *os.File { return it.inner.File() }
 
 // Read delivers normal outbound OS packets, encapsulated broadcast fan-out packets,
 // and Host user-space L3 forwarded packets to wireguard-go in batches up to BatchSize().
+// High-priority voice/ICMP packets (toWGHigh) are drained ahead of bulk traffic (toWG)
+// with a bounded per-batch quota so bulk/game flows can never be permanently starved.
 func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if len(bufs) == 0 || len(sizes) == 0 {
 		return 0, errors.New("intercept tun read buffer too small")
@@ -370,31 +418,87 @@ func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 		maxBatch = interceptBatchSize
 	}
 
+	var (
+		first      tunPacket
+		highCount  int
+		maxHighRun = maxBatch - 1
+	)
+	if maxHighRun < 1 {
+		maxHighRun = 1
+	}
+
+	// Fast non-blocking check: prefer toWGHigh if already queued.
 	select {
 	case <-it.closed:
 		return 0, os.ErrClosed
-	case pkt := <-it.toWG:
-		if len(bufs[0]) < offset+len(pkt.data) {
-			pkt.release()
-			return 0, errors.New("intercept tun read buffer too small")
+	case first = <-it.toWGHigh:
+		highCount = 1
+	default:
+		select {
+		case <-it.closed:
+			return 0, os.ErrClosed
+		case first = <-it.toWGHigh:
+			highCount = 1
+		case first = <-it.toWG:
 		}
-		sizes[0] = copy(bufs[0][offset:], pkt.data)
-		pkt.release()
 	}
+	if len(bufs[0]) < offset+len(first.data) {
+		first.release()
+		return 0, errors.New("intercept tun read buffer too small")
+	}
+	sizes[0] = copy(bufs[0][offset:], first.data)
+	first.release()
 
 	count := 1
 	for count < maxBatch {
+		// Fairness guardrail: if high-priority traffic already filled maxHighRun slots,
+		// give toWG a chance to claim the remaining slot(s) before draining more high-priority.
+		if highCount >= maxHighRun {
+			select {
+			case pkt := <-it.toWG:
+				if len(bufs[count]) < offset+len(pkt.data) {
+					pkt.release()
+					return count, nil
+				}
+				sizes[count] = copy(bufs[count][offset:], pkt.data)
+				pkt.release()
+				count++
+				continue
+			default:
+			}
+		}
 		select {
-		case pkt := <-it.toWG:
+		case pkt := <-it.toWGHigh:
 			if len(bufs[count]) < offset+len(pkt.data) {
 				pkt.release()
 				return count, nil
 			}
 			sizes[count] = copy(bufs[count][offset:], pkt.data)
 			pkt.release()
+			highCount++
 			count++
 		default:
-			return count, nil
+			select {
+			case pkt := <-it.toWGHigh:
+				if len(bufs[count]) < offset+len(pkt.data) {
+					pkt.release()
+					return count, nil
+				}
+				sizes[count] = copy(bufs[count][offset:], pkt.data)
+				pkt.release()
+				highCount++
+				count++
+			case pkt := <-it.toWG:
+				if len(bufs[count]) < offset+len(pkt.data) {
+					pkt.release()
+					return count, nil
+				}
+				sizes[count] = copy(bufs[count][offset:], pkt.data)
+				pkt.release()
+				count++
+			default:
+				return count, nil
+			}
 		}
 	}
 	return count, nil

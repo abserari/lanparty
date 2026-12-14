@@ -20,6 +20,7 @@ type PeerConfig struct {
 	Endpoint            string
 	AllowedIPs          []string
 	PersistentKeepalive int
+	SkipBroadcastFanout bool
 }
 
 // EngineConfig configures the local user-space WireGuard instance.
@@ -152,6 +153,16 @@ func (e *WireGuardEngine) InterceptStats() (broadcastSent, broadcastInjected, ho
 	return it.Stats()
 }
 
+// SetVoicePriorityPort configures the Host SFU UDP port prioritized in InterceptTUN.
+func (e *WireGuardEngine) SetVoicePriorityPort(port uint16) {
+	e.mu.Lock()
+	it := e.intercept
+	e.mu.Unlock()
+	if it != nil {
+		it.SetVoicePriorityPort(port)
+	}
+}
+
 // PingVirtualIP sends encrypted in-tunnel ICMP Echo probes to targetIP.
 func (e *WireGuardEngine) PingVirtualIP(ctx context.Context, targetIP string, count int, timeout time.Duration) (PingResult, error) {
 	e.mu.Lock()
@@ -197,7 +208,7 @@ func (e *WireGuardEngine) AddOrUpdatePeer(peer PeerConfig) error {
 	if err := dev.IpcSet(b.String()); err != nil {
 		return fmt.Errorf("apply peer %d config: %w", peer.PeerID, err)
 	}
-	if it != nil && peer.VirtualIP != "" {
+	if it != nil && peer.VirtualIP != "" && !peer.SkipBroadcastFanout {
 		it.AddPeerIP(peer.PublicKeyBase64, peer.VirtualIP)
 	}
 	return nil

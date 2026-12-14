@@ -17,8 +17,10 @@ const (
 	wsWriteTimeout              = 5 * time.Second
 	wsPongWait                  = 45 * time.Second
 	wsPingPeriod                = 20 * time.Second
-	wsSendQueueSize             = 64
+	wsSendQueueSize             = 256
 	wsEndpointUpdateMinInterval = 250 * time.Millisecond
+	wsInboundMsgRateLimit       = 40.0
+	wsInboundMsgBurst           = 80.0
 )
 
 var wsUpgrader = websocket.Upgrader{
@@ -36,6 +38,11 @@ type wsClient struct {
 	doneCh    chan struct{}
 	closeOnce sync.Once
 
+	// Reader-goroutine-only inbound signaling token bucket (prevents flood-kicking peers).
+	rateTokens       float64
+	rateLastRefill   time.Time
+	lastRateLimitErr time.Time
+
 	mu                 sync.RWMutex
 	roomCode           string
 	roomID             uint64
@@ -44,7 +51,43 @@ type wsClient struct {
 	role               protocol.Role
 	virtIP             string
 	wgPubKey           string
+	playerName         string
+	relayToken         uint64
+	authed             bool
 	lastEndpointUpdate time.Time
+
+	voiceChannelID  string
+	voicePeerID     uint64
+	voiceRelayToken uint64
+	voicePubKey     string
+}
+
+func (c *wsClient) allowInboundMsg(now time.Time) bool {
+	if c.rateLastRefill.IsZero() {
+		c.rateLastRefill = now
+		c.rateTokens = wsInboundMsgBurst
+	} else if elapsed := now.Sub(c.rateLastRefill).Seconds(); elapsed > 0 {
+		c.rateTokens += elapsed * wsInboundMsgRateLimit
+		if c.rateTokens > wsInboundMsgBurst {
+			c.rateTokens = wsInboundMsgBurst
+		}
+		c.rateLastRefill = now
+	}
+	if c.rateTokens < 1 {
+		return false
+	}
+	c.rateTokens -= 1
+	return true
+}
+
+func (c *wsClient) roomIdentity() (roomCode string, peerID uint64, playerName, virtIP string) {
+	c.mu.RLock()
+	roomCode = c.roomCode
+	peerID = c.peerID
+	playerName = c.playerName
+	virtIP = c.virtIP
+	c.mu.RUnlock()
+	return roomCode, peerID, playerName, virtIP
 }
 
 func newWSClient(conn *websocket.Conn) *wsClient {
@@ -282,6 +325,18 @@ func (h *signalingHub) membersOf(roomCode string, excludePeerID uint64) []*wsCli
 	return out
 }
 
+func (h *signalingHub) memberInRoom(roomCode string, peerID uint64) *wsClient {
+	if roomCode == "" || peerID == 0 {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if members := h.rooms[roomCode]; members != nil {
+		return members[peerID]
+	}
+	return nil
+}
+
 func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.MaxWSConns > 0 {
 		if cur := s.activeWS.Add(1); int(cur) > s.cfg.MaxWSConns {
@@ -302,6 +357,7 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 	s.hub.track(client)
 	defer func() {
 		s.hub.untrack(client)
+		s.leaveVoiceClient(client, true)
 		s.cleanupClient(client, false)
 		client.close()
 	}()
@@ -322,7 +378,16 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		now := time.Now()
+		_ = conn.SetReadDeadline(now.Add(wsPongWait))
+
+		if !client.allowInboundMsg(now) {
+			if client.lastRateLimitErr.IsZero() || now.Sub(client.lastRateLimitErr) >= time.Second {
+				client.lastRateLimitErr = now
+				client.sendError("rate_limited", "signaling message rate limit exceeded")
+			}
+			continue
+		}
 
 		var env protocol.Envelope
 		if err := json.Unmarshal(raw, &env); err != nil {
@@ -341,6 +406,57 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 			s.onListRooms(client, env)
 		case protocol.MsgPing:
 			_ = client.send(protocol.MsgPong, nil)
+
+		// Voice channels & dual-mode SFU signaling.
+		case protocol.MsgListVoiceChannels:
+			s.onListVoiceChannels(client, env)
+		case protocol.MsgVoiceJoin:
+			s.onVoiceJoin(client, env)
+		case protocol.MsgVoiceLeave:
+			s.onVoiceLeave(client, env)
+		case protocol.MsgVoiceStateUpdate:
+			s.onVoiceStateUpdate(client, env)
+		case protocol.MsgVoiceKeyDistribute:
+			s.onVoiceKeyDistribute(client, env)
+		case protocol.MsgVoiceSetPolicy:
+			s.onVoiceSetPolicy(client, env)
+		case protocol.MsgVoiceHostStatus:
+			s.onVoiceHostStatus(client, env)
+
+		// Room shared shelf signaling.
+		case protocol.MsgShelfPublish:
+			s.onShelfPublish(client, env)
+		case protocol.MsgShelfUnpublish:
+			s.onShelfUnpublish(client, env)
+		case protocol.MsgShelfSetPolicy:
+			s.onShelfSetPolicy(client, env)
+		case protocol.MsgShelfPullRequest:
+			s.onShelfPullRequest(client, env)
+		case protocol.MsgShelfPullGrant:
+			s.onShelfPullGrant(client, env)
+		case protocol.MsgShelfPullDeny:
+			s.onShelfPullDeny(client, env)
+
+		// Direct 1-to-1 file/directory transfer signaling.
+		case protocol.MsgTransferOffer:
+			s.onTransferOffer(client, env)
+		case protocol.MsgTransferAccept:
+			s.onTransferAccept(client, env)
+		case protocol.MsgTransferReject:
+			s.onTransferReject(client, env)
+		case protocol.MsgTransferReady:
+			s.onTransferReady(client, env)
+		case protocol.MsgTransferCancel:
+			s.onTransferCancel(client, env)
+		case protocol.MsgTransferDone:
+			s.onTransferDone(client, env)
+
+		// On-demand Guest<->Guest P2P shortcut signaling.
+		case protocol.MsgShortcutRequest:
+			s.onShortcutRequest(client, env)
+		case protocol.MsgShortcutTeardown:
+			s.onShortcutTeardown(client, env)
+
 		default:
 			client.sendError("unsupported_type", "unsupported signaling message type")
 		}
@@ -378,6 +494,9 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	client.role = member.Role
 	client.virtIP = member.VirtualIP
 	client.wgPubKey = member.WGPubKey
+	client.playerName = member.PlayerName
+	client.relayToken = member.RelayToken
+	client.authed = true
 	client.mu.Unlock()
 
 	peerInfos := make([]protocol.PeerInfo, 0, len(peers))
@@ -439,6 +558,15 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 			replaced.roomID = 0
 			replaced.connID = 0
 			replaced.peerID = 0
+			replaced.role = ""
+			replaced.virtIP = ""
+			replaced.wgPubKey = ""
+			replaced.relayToken = 0
+			if replaced.voiceChannelID == req.RoomCode && replaced.voicePeerID == member.PeerID {
+				replaced.voiceChannelID = ""
+				replaced.voicePeerID = 0
+				replaced.voiceRelayToken = 0
+			}
 		}
 		replaced.mu.Unlock()
 		replaced.close()
@@ -482,6 +610,23 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 
 	s.broadcastRoster(req.RoomCode, member.PeerID)
 
+	// Sync room shared shelf state on join/resume.
+	// On resume, always send MsgShelfSync (even if empty and !HostOnly) so the
+	// reconnecting client clears any shelf items deleted while it was offline.
+	if resumed {
+		if shelfEvt, changed := s.lobby.MarkShelfOwnerOnline(req.RoomCode, member.PeerID, true); changed {
+			s.broadcastShelfSync(req.RoomCode, shelfEvt)
+		} else if shelfEvt, ok := s.lobby.ShelfSnapshot(req.RoomCode); ok {
+			_ = client.send(protocol.MsgShelfSync, shelfEvt)
+		}
+	} else if shelfEvt, ok := s.lobby.ShelfSnapshot(req.RoomCode); ok && (len(shelfEvt.Items) > 0 || shelfEvt.HostOnly) {
+		_ = client.send(protocol.MsgShelfSync, shelfEvt)
+	}
+
+	if member.Role == protocol.RoleHost {
+		s.onRoomHostOnline(req.RoomCode, member.RoomID, member.PeerID, member.VirtualIP, client)
+	}
+
 	action := "joined"
 	if resumed {
 		action = "resumed"
@@ -496,12 +641,17 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 	roomID := client.roomID
 	connID := client.connID
 	peerID := client.peerID
+	role := client.role
 	virtIP := client.virtIP
 	wgPubKey := client.wgPubKey
 	client.roomCode = ""
 	client.roomID = 0
 	client.connID = 0
 	client.peerID = 0
+	client.role = ""
+	client.virtIP = ""
+	client.wgPubKey = ""
+	client.relayToken = 0
 	client.mu.Unlock()
 
 	if roomCode == "" || peerID == 0 {
@@ -517,6 +667,12 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 	gen, ok := s.lobby.MarkDisconnectedForConn(roomCode, peerID, connID)
 	if !ok {
 		return
+	}
+	if role == protocol.RoleHost {
+		s.onRoomHostOffline(roomCode, roomID)
+	}
+	if shelfEvt, changed := s.lobby.MarkShelfOwnerOnline(roomCode, peerID, false); changed {
+		s.broadcastShelfSync(roomCode, shelfEvt)
 	}
 	s.broadcastRoster(roomCode, 0)
 
@@ -571,14 +727,23 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 				cl.roomID = 0
 				cl.connID = 0
 				cl.peerID = 0
+				cl.role = ""
+				cl.virtIP = ""
+				cl.wgPubKey = ""
+				cl.relayToken = 0
 			}
 			cl.mu.Unlock()
 			_ = cl.send(protocol.MsgPeerLeft, leftEvt)
 		}
+		// Keep any active room voice channel alive on VPS SFU until the last voice member leaves.
+		s.onRoomClosedVoice(roomCode, roomID)
 		log.Printf("[signaling] room closed room=%s host_peer=%d", roomCode, peerID)
 		return
 	}
 
+	if shelfEvt, changed := s.lobby.RemoveShelfItemsByOwner(roomCode, peerID); changed {
+		s.broadcastShelfSync(roomCode, shelfEvt)
+	}
 	if host != nil {
 		_ = host.send(protocol.MsgPeerLeft, leftEvt)
 	}
@@ -788,6 +953,9 @@ func (s *Server) onListRooms(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(err), err.Error())
 		return
 	}
+	client.mu.Lock()
+	client.authed = true
+	client.mu.Unlock()
 	_ = client.send(protocol.MsgRoomList, rooms)
 }
 
@@ -813,6 +981,24 @@ func errorCodeFor(err error) string {
 		return "duplicate_pubkey"
 	case errors.Is(err, ErrInvalidResumeToken):
 		return "invalid_resume_token"
+	case errors.Is(err, ErrForbidden):
+		return "forbidden"
+	case errors.Is(err, ErrShelfFull):
+		return "shelf_full"
+	case errors.Is(err, ErrShelfItemNotFound):
+		return "shelf_item_not_found"
+	case errors.Is(err, ErrChannelNotFound):
+		return "channel_not_found"
+	case errors.Is(err, ErrChannelFull):
+		return "channel_full"
+	case errors.Is(err, ErrTooManyChannels):
+		return "too_many_channels"
+	case errors.Is(err, ErrPeerNotFound):
+		return "peer_not_found"
+	case errors.Is(err, ErrNotInRoom):
+		return "not_in_room"
+	case errors.Is(err, ErrNotInVoice):
+		return "not_in_voice"
 	default:
 		return "join_failed"
 	}
