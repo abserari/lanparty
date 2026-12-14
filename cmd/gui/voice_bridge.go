@@ -101,16 +101,21 @@ func (vs *voiceSession) shouldLeaveOnRoomExit() bool {
 }
 
 func (vs *voiceSession) activeChannelInfo() (bool, string) {
+	inVoice, label, _, _ := vs.trayInfo()
+	return inVoice, label
+}
+
+func (vs *voiceSession) trayInfo() (inVoice bool, label string, muted, deafened bool) {
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
 	if vs.engine == nil {
-		return false, ""
+		return false, "", false, false
 	}
-	label := strings.TrimSpace(vs.title)
+	label = strings.TrimSpace(vs.title)
 	if label == "" {
 		label = vs.channelID
 	}
-	return true, label
+	return true, label, vs.muted, vs.deafened
 }
 
 func (vs *voiceSession) pttSupportedLocked() bool {

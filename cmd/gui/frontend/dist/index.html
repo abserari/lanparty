@@ -592,6 +592,14 @@
         <input id="relayOnly" type="checkbox">
       </label>
 
+      <label id="closeToTrayRow" class="switch-row">
+        <span class="switch-text">
+          <strong>关闭窗口时直接收进系统托盘</strong>
+          <span>点击窗口关闭按钮不退出程序，直接隐藏到系统托盘后台挂机（右键托盘图标可开闭麦或彻底退出）</span>
+        </span>
+        <input id="closeToTray" type="checkbox">
+      </label>
+
       <div class="modal-actions">
         <button id="disconnectNodeSettings" class="btn" type="button" hidden>断开当前信令</button>
         <button id="cancelSettingsModal" class="btn" type="button">取消</button>
@@ -629,7 +637,7 @@
       <div class="modal-actions">
         <button id="closeGuardCancel" class="btn" type="button">取消</button>
         <button id="closeGuardQuit" class="btn btn-danger" type="button">断开并退出</button>
-        <button id="closeGuardMinimise" class="btn btn-primary" type="button">最小化继续挂机</button>
+        <button id="closeGuardMinimise" class="btn btn-primary" type="button">收进托盘继续挂机</button>
       </div>
     </div>
   </div>

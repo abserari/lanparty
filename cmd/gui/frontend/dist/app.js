@@ -1825,6 +1825,8 @@ function saveCurrentAsProfile() {
 }
 
 /* Close guard modal (covers active game room, active voice channel, and ongoing transfers) */
+let trayAvailableState = false;
+
 function showCloseGuard(evt) {
   const modal = $('closeGuardModal');
   const title = $('closeGuardTitle');
@@ -1833,8 +1835,12 @@ function showCloseGuard(evt) {
   const quitBtn = $('closeGuardQuit');
   const minBtn = $('closeGuardMinimise');
   const cancelBtn = $('closeGuardCancel');
+  const hasTray = (evt && typeof evt.tray_available === 'boolean') ? evt.tray_available : trayAvailableState;
   if (quitBtn) { quitBtn.disabled = false; quitBtn.textContent = '断开并退出'; }
-  if (minBtn) minBtn.disabled = false;
+  if (minBtn) {
+    minBtn.disabled = false;
+    minBtn.textContent = hasTray ? '收进托盘继续挂机' : '最小化继续挂机';
+  }
   if (cancelBtn) cancelBtn.disabled = false;
 
   const inRoom = !!(evt && (typeof evt.in_room === 'boolean' ? evt.in_room : evt.room_code));
@@ -1858,10 +1864,11 @@ function showCloseGuard(evt) {
     else if (inVoice) title.textContent = '语音频道正在通话中';
     else title.textContent = '仍有活跃任务正在运行';
   }
+  const suggest = hasTray ? '建议收进系统托盘继续后台挂机。' : '建议最小化继续后台挂机。';
   if (desc) {
     desc.textContent = parts.length
-      ? ('当前正在运行：' + parts.join('、') + '。直接退出会中断连接，建议最小化继续后台挂机。')
-      : '当前仍有活跃连接，建议最小化继续后台挂机。';
+      ? ('当前正在运行：' + parts.join('、') + '。直接退出会中断连接，' + suggest)
+      : ('当前仍有活跃连接，' + suggest);
   }
   modal.hidden = false;
 }
@@ -1869,6 +1876,37 @@ function showCloseGuard(evt) {
 function hideCloseGuard() {
   const modal = $('closeGuardModal');
   if (modal) modal.hidden = true;
+}
+
+const CLOSE_TO_TRAY_KEY = 'lanparty.close_to_tray';
+function syncCloseToTrayPref(enabled) {
+  const on = !!enabled;
+  try { localStorage.setItem(CLOSE_TO_TRAY_KEY, on ? '1' : '0'); } catch (_) {}
+  if (typeof backend().SetCloseToTray === 'function') {
+    backend().SetCloseToTray(on).catch(function () {});
+  }
+}
+
+function initTrayPreference() {
+  const toggle = $('closeToTray');
+  const row = $('closeToTrayRow');
+  let saved = false;
+  try { saved = localStorage.getItem(CLOSE_TO_TRAY_KEY) === '1'; } catch (_) {}
+  if (toggle) {
+    toggle.checked = saved;
+    toggle.addEventListener('change', function () {
+      syncCloseToTrayPref(toggle.checked);
+      toast(toggle.checked ? '已开启：关闭窗口时直接收进系统托盘' : '已关闭：关闭窗口时按常规方式确认退出', true);
+    });
+  }
+  syncCloseToTrayPref(saved);
+
+  if (typeof backend().TrayAvailable === 'function') {
+    backend().TrayAvailable().then(function (avail) {
+      trayAvailableState = !!avail;
+      if (row) row.hidden = !trayAvailableState;
+    }).catch(function () {});
+  }
 }
 
 /* Sound cue toggle */
@@ -1955,6 +1993,7 @@ function init() {
   initTheme();
   initSoundToggle();
   initTopologyCollapse();
+  initTrayPreference();
   loadForm();
   renderServerProfiles();
   refreshPreflight();
@@ -2105,7 +2144,11 @@ function init() {
   $('closeGuardCancel').addEventListener('click', hideCloseGuard);
   $('closeGuardMinimise').addEventListener('click', function () {
     hideCloseGuard();
-    if (typeof backend().MinimiseWindow === 'function') {
+    if (typeof backend().HideToTray === 'function') {
+      backend().HideToTray().catch(function () {
+        if (typeof backend().MinimiseWindow === 'function') backend().MinimiseWindow();
+      });
+    } else if (typeof backend().MinimiseWindow === 'function') {
       backend().MinimiseWindow();
     }
   });
