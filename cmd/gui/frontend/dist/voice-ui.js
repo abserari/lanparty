@@ -254,6 +254,10 @@
       return !!(this.ctx && this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING));
     },
 
+    hasActiveResources() {
+      return !!(this.ctx || this.stream || this.ws || this.reconnectTimer || this.sinkAudio);
+    },
+
     async setOutputDevice(deviceId) {
       const targetId = deviceId || '';
       this.activeOutputDeviceId = targetId;
@@ -287,6 +291,7 @@
       if (this.captureNode) {
         try {
           if (this.captureNode.port) this.captureNode.port.onmessage = null;
+          if ('onaudioprocess' in this.captureNode) this.captureNode.onaudioprocess = null;
           this.captureNode.disconnect();
         } catch (_) {}
         this.captureNode = null;
@@ -449,8 +454,12 @@
         ws.onclose = () => {
           if (gen !== this.startGen || this.ws !== ws) return;
           const needAudio = !!(voiceState.connected || voiceState.local_preview_only);
-          if (!needAudio) return;
+          if (!needAudio) {
+            this._cleanup();
+            return;
+          }
           if (this.reconnectAttempts >= 5) {
+            this._cleanup();
             if (app()) app().addLog('voice', '本地音频桥接断开且重连失败，请重新加入语音频道');
             return;
           }
@@ -586,8 +595,11 @@
           }
         }
       } catch (err) {
-        if (gen === this.startGen && app()) {
-          app().addLog('voice', '音频桥接初始化失败：' + (err && err.message ? err.message : err));
+        if (gen === this.startGen) {
+          this._cleanup();
+          if (app()) {
+            app().addLog('voice', '音频桥接初始化失败：' + (err && err.message ? err.message : err));
+          }
         }
       }
     },
@@ -1122,7 +1134,7 @@
       renderLobbyVoiceChannels();
     }
     renderActiveVoiceMembers(false);
-    if (!snap.connected && !snap.local_preview_only && audioBridge.isRunning()) {
+    if (!snap.connected && !snap.local_preview_only && audioBridge.hasActiveResources()) {
       audioBridge.stop();
     }
     const nextPeersKey = JSON.stringify(Object.keys(peerStateByID).sort());
@@ -1328,19 +1340,27 @@
     const prevOut = selectedOutputDeviceId;
     selectedInputDeviceId = ($('voiceInputDevice') && $('voiceInputDevice').value) || '';
     selectedOutputDeviceId = ($('voiceOutputDevice') && $('voiceOutputDevice').value) || '';
-    try {
-      localStorage.setItem('lp_voice_in_dev', selectedInputDeviceId);
-      localStorage.setItem('lp_voice_out_dev', selectedOutputDeviceId);
-    } catch (_) {}
 
     const activeAudio = !!(voiceState.connected || voiceState.local_preview_only);
     if (activeAudio) {
       if (kind === 'input' && selectedInputDeviceId !== prevIn) {
+        try { localStorage.setItem('lp_voice_in_dev', selectedInputDeviceId); } catch (_) {}
         await audioBridge.start();
       } else if (kind === 'output' && selectedOutputDeviceId !== prevOut) {
-        await audioBridge.setOutputDevice(selectedOutputDeviceId);
+        const ok = await audioBridge.setOutputDevice(selectedOutputDeviceId);
+        if (!ok) {
+          selectedOutputDeviceId = prevOut;
+          if ($('voiceOutputDevice')) $('voiceOutputDevice').value = prevOut;
+          if (app()) app().showToast('切换音频输出设备失败，当前环境将使用系统默认输出', true);
+          return;
+        }
       }
     }
+
+    try {
+      localStorage.setItem('lp_voice_in_dev', selectedInputDeviceId);
+      localStorage.setItem('lp_voice_out_dev', selectedOutputDeviceId);
+    } catch (_) {}
 
     if (app()) {
       const sel = kind === 'input' ? $('voiceInputDevice') : $('voiceOutputDevice');

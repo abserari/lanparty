@@ -61,6 +61,7 @@ type VoiceChannelState struct {
 	HostReady      bool
 	ForceVPS       bool
 	KeyCoordinator uint64
+	LastEpoch      uint16
 
 	SurvivalTokens map[uint64]voiceSurvivalToken
 	SurviveUntil   time.Time
@@ -200,6 +201,7 @@ func (ch *VoiceChannelState) routeSnapshotLocked(relayAddr string) protocol.Voic
 		VPSRelayAddr:   relayAddr,
 		VPSChannelID:   ch.VPSChannelID,
 		KeyCoordinator: ch.KeyCoordinator,
+		MinEpoch:       ch.LastEpoch,
 		HostOnline:     ch.HostOnline,
 		ForceVPS:       ch.ForceVPS,
 	}
@@ -786,6 +788,7 @@ func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
 		vpsChannelID = ch.VPSChannelID
 		if entry, found := ch.Members[peerID]; found && (entry.Client == client || entry.Client == nil) {
 			prevRoute := ch.routeSnapshotLocked(relayAddr)
+			wasCoordinator := ch.KeyCoordinator == peerID
 			delete(ch.Members, peerID)
 			delete(ch.DegradedPeers, peerID)
 			removed = true
@@ -802,6 +805,11 @@ func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
 				}
 				roster = []protocol.VoiceMember{}
 			} else {
+				// Ensure a newly elected KeyCoordinator advances beyond epoch 1 even if
+				// the departing coordinator never distributed a key over signaling yet.
+				if wasCoordinator && len(ch.Members) > 0 && ch.LastEpoch == 0 {
+					ch.LastEpoch = 1
+				}
 				ch.recomputeRouteLocked()
 				route = ch.routeSnapshotLocked(relayAddr)
 				routeChanged = route != prevRoute
@@ -917,7 +925,7 @@ func (s *Server) onVoiceKeyDistribute(client *wsClient, env protocol.Envelope) {
 		fromPubKey   string
 		notCoord     bool
 	)
-	s.voice.mu.RLock()
+	s.voice.mu.Lock()
 	if ch, ok := s.voice.channels[channelID]; ok {
 		if ch.KeyCoordinator != peerID {
 			notCoord = true
@@ -925,10 +933,13 @@ func (s *Server) onVoiceKeyDistribute(client *wsClient, env protocol.Envelope) {
 			fromPubKey = sender.Member.VoicePubKey
 			if target, okTarget := ch.Members[req.TargetPeerID]; okTarget {
 				targetClient = target.Client
+				if req.Epoch != 0 && (ch.LastEpoch == 0 || uint16(req.Epoch-ch.LastEpoch) < 0x8000) {
+					ch.LastEpoch = req.Epoch
+				}
 			}
 		}
 	}
-	s.voice.mu.RUnlock()
+	s.voice.mu.Unlock()
 
 	if notCoord {
 		client.sendError(errorCodeFor(ErrUnauthorized), "only the key coordinator may distribute voice keys")
@@ -1081,12 +1092,18 @@ func (s *Server) onVoiceHostStatus(client *wsClient, env protocol.Envelope) {
 			}
 			ch.recomputeRouteLocked()
 		} else if req.Ready && (req.HostVoicePort > 0 || ch.HostVoicePort > 0) {
+			hostRestarted := !ch.HostOnline || !ch.HostReady || (req.HostVoicePort > 0 && ch.HostVoicePort != 0 && req.HostVoicePort != ch.HostVoicePort)
 			if req.HostVoicePort > 0 {
 				ch.HostVoicePort = req.HostVoicePort
 			}
 			ch.HostOnline = true
 			ch.HostReady = true
-			clear(ch.DegradedPeers)
+			// Only clear guest-reported DegradedPeers when the Host SFU actually recovered
+			// from offline/not-ready or restarted on a new port; otherwise a routine Host Ready
+			// heartbeat would override degraded Guests and cause a 10s Host<->VPS flapping loop.
+			if hostRestarted {
+				clear(ch.DegradedPeers)
+			}
 			ch.recomputeRouteLocked()
 		} else {
 			ch.HostReady = false

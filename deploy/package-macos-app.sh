@@ -51,6 +51,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>LANParty 需要访问本地局域网，以发现同网段联机玩家并建立 P2P 虚拟局域网直连。</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>LANParty 需要访问麦克风，用于在开黑语音频道中与队友进行端到端加密语音通话与本地试麦。</string>
 </dict>
 </plist>
 EOF

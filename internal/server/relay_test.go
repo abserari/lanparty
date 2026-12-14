@@ -127,3 +127,23 @@ func TestRelayRateLimiterEnforcesPPSAndBytes(t *testing.T) {
 	}
 	relay.mu.Unlock()
 }
+
+func TestRelayEchoBucketSaturationEvictsOldestInsteadOfFailClosed(t *testing.T) {
+	relay := NewRelayServer("127.0.0.1:0")
+	relay.SetEchoLimits(10, 100000)
+
+	t0 := time.Unix(2000, 0)
+	for i := 0; i < maxEchoIPBuckets; i++ {
+		ip := net.IPv4(198, 51, byte(i>>8), byte(i&0xff))
+		if !relay.allowEcho(ip, t0.Add(time.Duration(i)*time.Millisecond)) {
+			t.Fatalf("expected initial echo bucket %d to be allowed", i)
+		}
+	}
+
+	// Map is now at maxEchoIPBuckets; a brand-new legitimate client IP must evict the stalest bucket
+	// and be allowed instead of failing closed permanently.
+	newIP := net.IPv4(203, 0, 113, 99)
+	if !relay.allowEcho(newIP, t0.Add(time.Duration(maxEchoIPBuckets)*time.Millisecond)) {
+		t.Fatalf("new client IP should be allowed via oldest-bucket eviction when echo map is full")
+	}
+}

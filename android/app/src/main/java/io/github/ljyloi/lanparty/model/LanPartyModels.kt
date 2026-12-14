@@ -6,6 +6,7 @@ import org.json.JSONObject
 data class ConnectionConfig(
     val serverUrl: String = "",
     val groupSecret: String = "",
+    val relayAddr: String = "",
     val roomCode: String = "",
     val roomPass: String = "",
     val playerName: String = "AndroidPad",
@@ -14,9 +15,12 @@ data class ConnectionConfig(
     fun toGoJson(): String {
         val obj = JSONObject()
         obj.put("server_url", serverUrl.trim())
-        obj.put("group_secret", groupSecret.trim())
+        obj.put("group_secret", groupSecret)
+        if (relayAddr.isNotBlank()) {
+            obj.put("relay_addr", relayAddr.trim())
+        }
         obj.put("room_code", roomCode.trim())
-        obj.put("room_pass", roomPass.trim())
+        obj.put("room_pass", roomPass)
         obj.put("role", "guest")
         obj.put("player_name", playerName.trim().ifEmpty { "AndroidPad" })
         obj.put("disable_direct", disableDirect)

@@ -214,7 +214,26 @@ func (r *RelayServer) allowEcho(ip net.IP, now time.Time) bool {
 		b, ok := r.echoIPBuckets[key]
 		if !ok {
 			if len(r.echoIPBuckets) >= maxEchoIPBuckets {
-				return false
+				// Evict the stalest IP bucket (preferring expired ones) instead of
+				// failing closed and blocking all new legitimate clients on spoofed flood.
+				cutoff := now.Add(-30 * time.Second)
+				evicted := false
+				var oldestKey string
+				var oldestTime time.Time
+				for k, cand := range r.echoIPBuckets {
+					if cand.lastRefill.Before(cutoff) {
+						delete(r.echoIPBuckets, k)
+						evicted = true
+						break
+					}
+					if oldestKey == "" || cand.lastRefill.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = cand.lastRefill
+					}
+				}
+				if !evicted && oldestKey != "" {
+					delete(r.echoIPBuckets, oldestKey)
+				}
 			}
 			b = &echoBucket{lastRefill: now, tokens: burst}
 			r.echoIPBuckets[key] = b
@@ -225,7 +244,9 @@ func (r *RelayServer) allowEcho(ip net.IP, now time.Time) bool {
 				if b.tokens > burst {
 					b.tokens = burst
 				}
-				b.lastRefill = now
+				if b.tokens >= 1 {
+					b.lastRefill = now
+				}
 			}
 		}
 		if b.tokens < 1 {
@@ -239,6 +260,7 @@ func (r *RelayServer) allowEcho(ip net.IP, now time.Time) bool {
 	}
 	if ipBucket != nil {
 		ipBucket.tokens -= 1
+		ipBucket.lastRefill = now
 	}
 	return true
 }

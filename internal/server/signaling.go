@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -469,6 +470,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
+	req.RoomCode = strings.TrimSpace(req.RoomCode)
 
 	// Clean up any previous room membership on this same connection first.
 	s.cleanupClient(client, true)
@@ -552,6 +554,10 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	client.sendMu.Unlock()
 
 	if replaced != nil {
+		// Explicitly detach any voice channel membership on the superseded connection
+		// (with hostDisconnecting=false so a resumed Host does not trigger host-offline failover)
+		// before clearing room identity and closing the old socket.
+		s.leaveVoiceClient(replaced, false)
 		replaced.mu.Lock()
 		if replaced.roomCode == req.RoomCode && replaced.peerID == member.PeerID {
 			replaced.roomCode = ""
@@ -562,11 +568,6 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 			replaced.virtIP = ""
 			replaced.wgPubKey = ""
 			replaced.relayToken = 0
-			if replaced.voiceChannelID == req.RoomCode && replaced.voicePeerID == member.PeerID {
-				replaced.voiceChannelID = ""
-				replaced.voicePeerID = 0
-				replaced.voiceRelayToken = 0
-			}
 		}
 		replaced.mu.Unlock()
 		replaced.close()

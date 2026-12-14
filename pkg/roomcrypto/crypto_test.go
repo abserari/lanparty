@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestSealAndOpenKey(t *testing.T) {
@@ -207,5 +208,71 @@ func TestSafeJoinPathRejectsSymlinkEscape(t *testing.T) {
 	}
 	if _, err := SafeJoinPath(base, "mods/evil.jar"); err == nil {
 		t.Fatalf("SafeJoinPath allowed symlink traversal outside baseDir")
+	}
+}
+
+func TestVoiceCipherSecurityHardening(t *testing.T) {
+	vc := NewVoiceCipher()
+	k1, _ := RandomKey()
+	k2, _ := RandomKey()
+	if err := vc.SetEpochKey(1, k1); err != nil {
+		t.Fatalf("SetEpochKey(1): %v", err)
+	}
+	plain := []byte("audio-20ms")
+
+	// 1. 16-bit seq wraparound anti-replay defense:
+	// Capture an early frame (seq=10, ts=10*960), advance to seq=33000, ts=33000*960 (> 32768 frames later).
+	// Replaying the old frame has int16(10 - 33000) > 0, but older timestamp must be rejected without
+	// advancing maxSeq or blackholing subsequent live frame seq=33001.
+	_, oldCT, err := vc.EncryptVoice(1, 7, 10, 10*960, 1, plain)
+	if err != nil {
+		t.Fatalf("EncryptVoice old: %v", err)
+	}
+	_, curCT, err := vc.EncryptVoice(1, 7, 33000, 33000*960, 1, plain)
+	if err != nil {
+		t.Fatalf("EncryptVoice cur: %v", err)
+	}
+	_, nextCT, err := vc.EncryptVoice(1, 7, 33001, 33001*960, 1, plain)
+	if err != nil {
+		t.Fatalf("EncryptVoice next: %v", err)
+	}
+	if _, err := vc.DecryptVoice(1, 7, 1, 33000, 33000*960, 1, curCT); err != nil {
+		t.Fatalf("DecryptVoice cur: %v", err)
+	}
+	if _, err := vc.DecryptVoice(1, 7, 1, 10, 10*960, 1, oldCT); err != ErrReplayedFrame {
+		t.Fatalf("expected ErrReplayedFrame on wrapped old-timestamp replay, got %v", err)
+	}
+	if _, err := vc.DecryptVoice(1, 7, 1, 33001, 33001*960, 1, nextCT); err != nil {
+		t.Fatalf("live frame after rejected replay must not be blackholed: %v", err)
+	}
+
+	// 2. Purged superseded epoch cannot be resurrected via SetEpochKey.
+	vc.mu.Lock()
+	vc.graceDuration = -time.Second
+	vc.mu.Unlock()
+	if err := vc.SetEpochKey(2, k2); err != nil {
+		t.Fatalf("SetEpochKey(2): %v", err)
+	}
+	// Trigger expiry purge of epoch 1.
+	if _, err := vc.DecryptVoice(1, 7, 1, 33001, 33001*960, 1, nextCT); err != ErrUnknownEpoch {
+		t.Fatalf("expected ErrUnknownEpoch after grace expiry, got %v", err)
+	}
+	if err := vc.SetEpochKey(1, k1); err != ErrUnknownEpoch {
+		t.Fatalf("expected ErrUnknownEpoch when trying to resurrect purged epoch 1, got %v", err)
+	}
+
+	// 3. Per-epoch frame cap triggers ErrEpochExhausted.
+	vc.mu.RLock()
+	vc.aeads[2].txCount.Store(MaxEncryptFramesPerEpoch)
+	vc.mu.RUnlock()
+	if _, _, err := vc.EncryptVoice(1, 7, 1, 960, 1, plain); err != ErrEpochExhausted {
+		t.Fatalf("expected ErrEpochExhausted at frame cap, got %v", err)
+	}
+
+	// 4. Reset clears all state so epoch 1 can be cleanly installed with a brand-new key on rejoin.
+	vc.Reset()
+	k3, _ := RandomKey()
+	if err := vc.SetEpochKey(1, k3); err != nil {
+		t.Fatalf("SetEpochKey(1) after Reset failed: %v", err)
 	}
 }

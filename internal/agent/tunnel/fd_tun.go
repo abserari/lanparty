@@ -37,6 +37,7 @@ func NewFDTUN(fd int, name string, mtu int) (tun.Device, error) {
 		mtu = 1280
 	}
 	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
 		return nil, fmt.Errorf("set TUN fd %d nonblocking: %w", fd, err)
 	}
 	events := make(chan tun.Event, 4)

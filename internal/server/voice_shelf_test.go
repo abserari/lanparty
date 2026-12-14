@@ -459,11 +459,18 @@ func TestRoomVoiceHostSFUAndHostDisconnectResilience(t *testing.T) {
 	}
 	_ = readUntilType(t, guestAWS, protocol.MsgVoiceRouteUpdate)
 
-	// 5. Host recovers Ready=true, then toggles ForceVPS=true and back to ForceVPS=false.
+	// 5. Routine Host Ready=true heartbeat must NOT clear Guest A's degradation (prevents 10s flapping);
+	//    recovery back to VoiceHubHost happens when Guest A reports Degraded=false.
 	sendEnvelope(t, hostWS, protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
 		ChannelID: "mc-voice", HostVoicePort: 48100, Ready: true,
 	})
-	_ = readUntilType(t, guestAWS, protocol.MsgVoiceRouteUpdate)
+	sendEnvelope(t, guestAWS, protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
+		ChannelID: "mc-voice", Degraded: false,
+	})
+	routeRec, _ := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](readUntilType(t, guestAWS, protocol.MsgVoiceRouteUpdate))
+	if routeRec.ActiveHub != protocol.VoiceHubHost || routeRec.Reason != protocol.VoiceReasonHostDirect {
+		t.Fatalf("expected host_direct after Guest A cleared degradation, got %+v", routeRec)
+	}
 	_ = readUntilType(t, guestBWS, protocol.MsgVoiceRouteUpdate)
 
 	sendEnvelope(t, hostWS, protocol.MsgVoiceSetPolicy, protocol.VoiceSetPolicyRequest{
@@ -1969,5 +1976,95 @@ func TestRoomCodeReuseIsolatesVoiceChannelAndHostRosterSync(t *testing.T) {
 	}
 	if len(hostBRoster.Members) != 1 || hostBRoster.Members[0].PeerID != guestBVoice.PeerID {
 		t.Fatalf("non-voice HostB did not receive clean Room B voice roster: %+v", hostBRoster)
+	}
+}
+
+func TestJoinRoomTrimsRoomCodeAndResumeDetachesVoice(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. P0-1: Join with leading/trailing whitespace in RoomCode -> normalized room_code,
+	//    and MsgLeaveRoom cleans up room, relay session, and hub with zero leak.
+	ws := dialTestWS(t, httpAddr)
+	defer ws.Close()
+	sendEnvelope(t, ws, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "  trim-room  ", Role: protocol.RoleHost, PlayerName: "Host", WGPubKey: "h-wg",
+	})
+	joined, err := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, ws, protocol.MsgRoomJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined.RoomCode != "trim-room" {
+		t.Fatalf("expected trimmed room_code=%q, got %q", "trim-room", joined.RoomCode)
+	}
+	sendEnvelope(t, ws, protocol.MsgLeaveRoom, struct{}{})
+	// Sync via list_rooms to verify room was completely removed.
+	sendEnvelope(t, ws, protocol.MsgListRooms, protocol.ListRoomsRequest{})
+	rooms, err := protocol.UnmarshalPayload[[]protocol.RoomSummary](readUntilType(t, ws, protocol.MsgRoomList))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rooms) != 0 {
+		t.Fatalf("expected 0 rooms after leaving trimmed room, got %+v", rooms)
+	}
+
+	// 2. P1-7 & P0-3: Host joins room + voice, Guest joins room + voice;
+	//    Host resumes room on a second WS without rejoining voice -> old voice membership MUST be detached
+	//    (no ghost KeyCoordinator left behind), and Guest is promoted with MinEpoch >= 1!
+	host1 := dialTestWS(t, httpAddr)
+	defer host1.Close()
+	sendEnvelope(t, host1, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "resume-voice", Role: protocol.RoleHost, PlayerName: "Host", WGPubKey: "rv-h-wg",
+	})
+	hostJoined, _ := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, host1, protocol.MsgRoomJoined))
+
+	sendEnvelope(t, host1, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "resume-voice", PlayerName: "Host", VoicePubKey: "rv-h-vpk",
+	})
+	_ = readUntilType(t, host1, protocol.MsgVoiceJoined)
+
+	guest := dialTestWS(t, httpAddr)
+	defer guest.Close()
+	sendEnvelope(t, guest, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "resume-voice", Role: protocol.RoleGuest, PlayerName: "Guest", WGPubKey: "rv-g-wg",
+	})
+	_ = readUntilType(t, guest, protocol.MsgRoomJoined)
+	sendEnvelope(t, guest, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "resume-voice", PlayerName: "Guest", VoicePubKey: "rv-g-vpk",
+	})
+	guestVoice, _ := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, guest, protocol.MsgVoiceJoined))
+
+	// Host resumes room on host2 while host1 is still open.
+	host2 := dialTestWS(t, httpAddr)
+	defer host2.Close()
+	sendEnvelope(t, host2, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode:    "resume-voice",
+		Role:        protocol.RoleHost,
+		PlayerName:  "Host",
+		WGPubKey:    "rv-h-wg",
+		ResumeToken: hostJoined.ResumeToken,
+	})
+	_ = readUntilType(t, host2, protocol.MsgRoomJoined)
+
+	// Guest should receive an updated voice route promoting Guest to KeyCoordinator with MinEpoch >= 1
+	// and updated roster containing only Guest (no ghost Host1 entry).
+	promotedRoute, err := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](readUntilType(t, guest, protocol.MsgVoiceRouteUpdate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if promotedRoute.KeyCoordinator != guestVoice.PeerID {
+		t.Fatalf("expected Guest (%d) promoted to KeyCoordinator after Host1 replaced, got %+v", guestVoice.PeerID, promotedRoute)
+	}
+	if promotedRoute.MinEpoch < 1 {
+		t.Fatalf("expected MinEpoch >= 1 after coordinator handoff, got %+v", promotedRoute)
 	}
 }

@@ -219,10 +219,10 @@ func isUsablePhysicalIPv4(ip net.IP) bool {
 	if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() || ip4.IsMulticast() {
 		return false
 	}
-	if virtualLANSubnet.Contains(ip4) || proxyTUNSubnet.Contains(ip4) || cgnatSubnet.Contains(ip4) {
+	if virtualLANSubnet.Contains(ip4) || proxyTUNSubnet.Contains(ip4) {
 		return false
 	}
-	return ip4.IsPrivate() || IsPublicIPv4(ip4)
+	return ip4.IsPrivate() || cgnatSubnet.Contains(ip4) || IsPublicIPv4(ip4)
 }
 
 // IsLoopbackTarget reports whether a host:port or host target resolves to a loopback address.

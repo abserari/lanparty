@@ -116,6 +116,7 @@ type echoResult struct {
 type peerEntry struct {
 	peerID         uint64
 	state          *PeerPathState
+	pinned         []*net.UDPAddr
 	candidates     []*net.UDPAddr
 	lastNotified   atomic.Uint32
 	lastStrategy   protocol.PunchStrategy
@@ -727,6 +728,7 @@ func (b *MagicBind) UpdateExistingPeerCandidates(peerID uint64, candidates []str
 		pe.state.ClearRelayFallback(now)
 	}
 	if len(parsed) > 0 {
+		pe.pinned = appendCappedUDPAddrs(nil, parsed, maxPeerCandidates/2)
 		var keep []*net.UDPAddr
 		if active := pe.state.CurrentPathAt(now); active != nil && active.Kind.IsDirect() && active.Addr != nil {
 			keep = append(keep, active.Addr)
@@ -735,7 +737,7 @@ func (b *MagicBind) UpdateExistingPeerCandidates(peerID uint64, candidates []str
 			keep = append(keep, pe.directRemote)
 		}
 		pe.candidates = appendCappedUDPAddrs(keep, parsed, maxPeerCandidates)
-		b.syncPeerAddrIndexLocked(peerID, pe.candidates)
+		b.syncPeerAddrIndexLocked(peerID, pe)
 	}
 	b.mu.Unlock()
 	return true
@@ -769,6 +771,7 @@ func (b *MagicBind) registerPeerInternal(peerID uint64, wgPubKey string, candida
 	if len(parsed) > 0 {
 		// Replace stale server-advertised candidates while preserving any currently
 		// active direct path or promoted Birthday socket so live traffic stays intact.
+		pe.pinned = appendCappedUDPAddrs(nil, parsed, maxPeerCandidates/2)
 		var keep []*net.UDPAddr
 		if active := pe.state.CurrentPathAt(now); active != nil && active.Kind.IsDirect() && active.Addr != nil {
 			keep = append(keep, active.Addr)
@@ -777,7 +780,7 @@ func (b *MagicBind) registerPeerInternal(peerID uint64, wgPubKey string, candida
 			keep = append(keep, pe.directRemote)
 		}
 		pe.candidates = appendCappedUDPAddrs(keep, parsed, maxPeerCandidates)
-		b.syncPeerAddrIndexLocked(peerID, pe.candidates)
+		b.syncPeerAddrIndexLocked(peerID, pe)
 	}
 	b.mu.Unlock()
 }
@@ -1172,9 +1175,9 @@ func (b *MagicBind) handlePunchPing(src *net.UDPAddr, payload []byte) {
 	pe, ok := b.peers[frame.SenderID]
 	needReciprocalPing := false
 	if ok {
-		pe.candidates = appendCappedUDPAddrs(pe.candidates, []*net.UDPAddr{cloneUDPAddr(src)}, maxPeerCandidates)
-		b.syncPeerAddrIndexLocked(frame.SenderID, pe.candidates)
 		active := pe.state.CurrentPath()
+		b.appendPeerCandidatesLocked(pe, []*net.UDPAddr{cloneUDPAddr(src)}, maxPeerCandidates)
+		b.syncPeerAddrIndexLocked(frame.SenderID, pe)
 		needReciprocalPing = active == nil || active.Kind == PathRelay
 	}
 	b.mu.Unlock()
@@ -1225,9 +1228,11 @@ func (b *MagicBind) handlePunchPong(src *net.UDPAddr, payload []byte) {
 
 	b.mu.Lock()
 	pe, ok := b.peers[frame.SenderID]
+	var active *Candidate
 	if ok {
-		pe.candidates = appendCappedUDPAddrs(pe.candidates, []*net.UDPAddr{cloneUDPAddr(src)}, maxPeerCandidates)
-		b.syncPeerAddrIndexLocked(frame.SenderID, pe.candidates)
+		active = pe.state.UpdateCandidate(kind, src, rtt, now)
+		b.appendPeerCandidatesLocked(pe, []*net.UDPAddr{cloneUDPAddr(src)}, maxPeerCandidates)
+		b.syncPeerAddrIndexLocked(frame.SenderID, pe)
 	}
 	b.mu.Unlock()
 
@@ -1235,7 +1240,6 @@ func (b *MagicBind) handlePunchPong(src *net.UDPAddr, payload []byte) {
 		return
 	}
 
-	active := pe.state.UpdateCandidate(kind, src, rtt, now)
 	b.maybeNotifyPathChange(pe, active)
 }
 
@@ -1328,6 +1332,10 @@ func (b *MagicBind) promoteDirectConn(peerID uint64, uc udpConn, remote *net.UDP
 	if !kind.IsDirect() {
 		return false
 	}
+	if rawConn, ok := uc.(*net.UDPConn); ok {
+		_ = rawConn.SetReadBuffer(clientUDPSocketBufBytes)
+		_ = rawConn.SetWriteBuffer(clientUDPSocketBufBytes)
+	}
 
 	dCtx, dCancel := context.WithCancel(context.Background())
 
@@ -1338,13 +1346,16 @@ func (b *MagicBind) promoteDirectConn(peerID uint64, uc udpConn, remote *net.UDP
 		dCancel()
 		return false
 	}
+	// Update PeerPathState BEFORE exposing directConn so concurrent maybeNotifyPathChange
+	// calls cannot observe an expired prior path and close the newly promoted socket.
+	active := pe.state.UpdateCandidate(kind, remote, rtt, time.Now())
 	oldConn := pe.directConn
 	oldCancel := pe.directCancel
 	pe.directConn = uc
 	pe.directRemote = cloneUDPAddr(remote)
 	pe.directCancel = dCancel
-	pe.candidates = appendCappedUDPAddrs(pe.candidates, []*net.UDPAddr{cloneUDPAddr(remote)}, maxPeerCandidates)
-	b.syncPeerAddrIndexLocked(peerID, pe.candidates)
+	b.appendPeerCandidatesLocked(pe, []*net.UDPAddr{cloneUDPAddr(remote)}, maxPeerCandidates)
+	b.syncPeerAddrIndexLocked(peerID, pe)
 	b.mu.Unlock()
 
 	if oldCancel != nil {
@@ -1356,7 +1367,6 @@ func (b *MagicBind) promoteDirectConn(peerID uint64, uc udpConn, remote *net.UDP
 
 	go dispatchLoop(dCtx, uc, b.handlePacket)
 
-	active := pe.state.UpdateCandidate(kind, remote, rtt, time.Now())
 	b.maybeNotifyPathChange(pe, active)
 	return true
 }
@@ -1724,15 +1734,67 @@ func (b *MagicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	return nil
 }
 
-func (b *MagicBind) syncPeerAddrIndexLocked(peerID uint64, cands []*net.UDPAddr) {
+func (b *MagicBind) appendPeerCandidatesLocked(pe *peerEntry, added []*net.UDPAddr, maxLen int) {
+	if pe == nil {
+		return
+	}
+	var protected []*net.UDPAddr
+	if pe.state != nil {
+		if active := pe.state.CurrentPath(); active != nil && active.Kind.IsDirect() && active.Addr != nil {
+			protected = append(protected, active.Addr)
+		}
+	}
+	if pe.directRemote != nil {
+		protected = append(protected, pe.directRemote)
+	}
+	protected = mergeUDPAddrs(protected, pe.pinned)
+	if maxLen > 0 && len(protected) >= maxLen {
+		pe.candidates = append([]*net.UDPAddr(nil), protected[:maxLen]...)
+		return
+	}
+	protectedSet := make(map[string]struct{}, len(protected))
+	for _, a := range protected {
+		if a != nil {
+			protectedSet[a.String()] = struct{}{}
+		}
+	}
+	merged := mergeUDPAddrs(pe.candidates, added)
+	var ephemeral []*net.UDPAddr
+	for _, a := range merged {
+		if a == nil {
+			continue
+		}
+		if _, isProtected := protectedSet[a.String()]; !isProtected {
+			ephemeral = append(ephemeral, a)
+		}
+	}
+	rem := maxLen - len(protected)
+	if maxLen > 0 && len(ephemeral) > rem {
+		ephemeral = ephemeral[len(ephemeral)-rem:]
+	}
+	pe.candidates = append(protected, ephemeral...)
+}
+
+func (b *MagicBind) syncPeerAddrIndexLocked(peerID uint64, pe *peerEntry) {
 	for k, v := range b.addrToPeer {
 		if v == peerID {
 			delete(b.addrToPeer, k)
 		}
 	}
-	for _, addr := range cands {
+	if pe == nil {
+		return
+	}
+	for _, addr := range pe.candidates {
 		if addr != nil {
 			b.addrToPeer[addr.String()] = peerID
+		}
+	}
+	if pe.directRemote != nil {
+		b.addrToPeer[pe.directRemote.String()] = peerID
+	}
+	if pe.state != nil {
+		if active := pe.state.CurrentPath(); active != nil && active.Kind.IsDirect() && active.Addr != nil {
+			b.addrToPeer[active.Addr.String()] = peerID
 		}
 	}
 }

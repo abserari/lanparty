@@ -233,7 +233,7 @@ func listWindowsAdapters() ([]winAdapterSummary, error) {
 			sum.allIPs = append(sum.allIPs, ip)
 
 			if ip4 := ip.To4(); ip4 != nil {
-				if proxyTUNSubnet.Contains(ip4) || virtualLANSubnet.Contains(ip4) || cgnatSubnet.Contains(ip4) {
+				if proxyTUNSubnet.Contains(ip4) || virtualLANSubnet.Contains(ip4) {
 					sum.hasProxyAddr = true
 				}
 				if sum.bestV4 == nil && isUsablePhysicalIPv4(ip4) {

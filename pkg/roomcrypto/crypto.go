@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -30,7 +31,12 @@ var (
 	ErrInvalidNonceSize = errors.New("invalid nonce length")
 	ErrReplayedFrame    = errors.New("replayed voice frame")
 	ErrEpochConflict    = errors.New("conflicting key for existing voice epoch")
+	ErrEpochExhausted   = errors.New("voice key epoch frame limit reached")
 )
+
+// MaxEncryptFramesPerEpoch is strictly below 2^15 (32768) so 16-bit RTP sequence
+// numbers never wrap within a single key epoch and ChaCha20-Poly1305 nonces cannot collide.
+const MaxEncryptFramesPerEpoch = 30000
 
 // KeyPair is a Curve25519 key pair used for voice E2EE key distribution
 // (and compatible with WireGuard base64 public keys).
@@ -207,18 +213,30 @@ type voiceReplayKey struct {
 type voiceReplayWindow struct {
 	initialized bool
 	maxSeq      uint16
+	maxTS       uint32
 	bitmap      uint64
 }
 
-func (w *voiceReplayWindow) checkAndUpdate(seq uint16) bool {
+// maxVoiceReorderSamples bounds how far behind maxTS an out-of-order frame in the
+// 64-packet jitter window may be (10 seconds at 48 kHz).
+const maxVoiceReorderSamples = 48000 * 10
+
+func (w *voiceReplayWindow) checkAndUpdate(seq uint16, timestamp uint32) bool {
 	if !w.initialized {
 		w.initialized = true
 		w.maxSeq = seq
+		w.maxTS = timestamp
 		w.bitmap = 1
 		return true
 	}
 	diff := int16(seq - w.maxSeq)
+	tsDiff := int32(timestamp - w.maxTS)
 	if diff > 0 {
+		// Reject frames claiming a newer 16-bit seq with an older RTP timestamp
+		// (prevents 16-bit seq wraparound replays from advancing maxSeq and blackholing live audio).
+		if tsDiff < 0 {
+			return false
+		}
 		shift := uint(diff)
 		if shift >= 64 {
 			w.bitmap = 1
@@ -226,9 +244,14 @@ func (w *voiceReplayWindow) checkAndUpdate(seq uint16) bool {
 			w.bitmap = (w.bitmap << shift) | 1
 		}
 		w.maxSeq = seq
+		w.maxTS = timestamp
 		return true
 	}
 	if diff == 0 {
+		return false
+	}
+	// Older out-of-order packet cannot carry a strictly newer timestamp or be absurdly old.
+	if tsDiff > 0 || tsDiff < -maxVoiceReorderSamples {
 		return false
 	}
 	age := uint(-diff)
@@ -245,6 +268,11 @@ func (w *voiceReplayWindow) checkAndUpdate(seq uint16) bool {
 
 const maxVoiceReplayEntries = 2048
 
+type voiceEpochAEAD struct {
+	aead    cipher.AEAD
+	txCount atomic.Uint32
+}
+
 // VoiceCipher manages epoch-keyed ChaCha20-Poly1305 encryption for room voice frames.
 // Retaining recent previous epochs briefly avoids glitches during key rotation while expiring
 // superseded epochs after a short monotonic grace window so departed peers lose decryption access quickly.
@@ -252,9 +280,10 @@ type VoiceCipher struct {
 	mu               sync.RWMutex
 	currentEpoch     uint16
 	hasEpoch         bool
-	aeads            map[uint16]cipher.AEAD
+	aeads            map[uint16]*voiceEpochAEAD
 	keys             map[uint16][KeySize]byte
 	supersededExpiry map[uint16]time.Time
+	purgedEpochs     map[uint16]struct{}
 	replay           map[voiceReplayKey]*voiceReplayWindow
 	graceDuration    time.Duration
 }
@@ -262,12 +291,26 @@ type VoiceCipher struct {
 // NewVoiceCipher constructs an empty VoiceCipher ready for epoch keys.
 func NewVoiceCipher() *VoiceCipher {
 	return &VoiceCipher{
-		aeads:            make(map[uint16]cipher.AEAD),
+		aeads:            make(map[uint16]*voiceEpochAEAD),
 		keys:             make(map[uint16][KeySize]byte),
 		supersededExpiry: make(map[uint16]time.Time),
+		purgedEpochs:     make(map[uint16]struct{}),
 		replay:           make(map[voiceReplayKey]*voiceReplayWindow),
 		graceDuration:    5 * time.Second, // 5s transition grace for in-flight packets during rotation
 	}
+}
+
+// Reset clears all installed epoch keys, expiry records, and replay state (used on channel rejoin/reconnect).
+func (vc *VoiceCipher) Reset() {
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	vc.currentEpoch = 0
+	vc.hasEpoch = false
+	clear(vc.aeads)
+	clear(vc.keys)
+	clear(vc.supersededExpiry)
+	clear(vc.purgedEpochs)
+	clear(vc.replay)
 }
 
 func epochAhead(candidate, current uint16) bool {
@@ -281,6 +324,10 @@ func (vc *VoiceCipher) purgeEpochLocked(ep uint16) {
 	delete(vc.aeads, ep)
 	delete(vc.keys, ep)
 	delete(vc.supersededExpiry, ep)
+	if vc.purgedEpochs == nil {
+		vc.purgedEpochs = make(map[uint16]struct{})
+	}
+	vc.purgedEpochs[ep] = struct{}{}
 	for rk := range vc.replay {
 		if rk.epoch == ep {
 			delete(vc.replay, rk)
@@ -291,7 +338,7 @@ func (vc *VoiceCipher) purgeEpochLocked(ep uint16) {
 // SetEpochKey installs a 32-byte symmetric key for the given epoch and promotes it
 // to the active send epoch when it is the first epoch or ahead of currentEpoch (wrap-safe).
 // Re-installing an existing epoch with a different key is rejected to prevent key-collision
-// or downgrade tampering, and re-installing an already-superseded epoch never extends its expiry.
+// or downgrade tampering, and purged/superseded epochs can never be resurrected.
 func (vc *VoiceCipher) SetEpochKey(epoch uint16, key [KeySize]byte) error {
 	aead, err := chacha20poly1305.New(key[:])
 	if err != nil {
@@ -309,19 +356,24 @@ func (vc *VoiceCipher) SetEpochKey(epoch uint16, key [KeySize]byte) error {
 	}
 
 	if vc.hasEpoch && !epochAhead(epoch, vc.currentEpoch) {
-		// Reject stale epochs outside the retention window.
+		// Reject stale or previously purged epochs so expired keys cannot be resurrected
+		// or have their anti-replay history wiped.
 		if uint16(vc.currentEpoch-epoch) > 3 {
 			return ErrUnknownEpoch
 		}
-		vc.aeads[epoch] = aead
+		if _, purged := vc.purgedEpochs[epoch]; purged {
+			return ErrUnknownEpoch
+		}
+		vc.aeads[epoch] = &voiceEpochAEAD{aead: aead}
 		vc.keys[epoch] = key
 		vc.supersededExpiry[epoch] = now.Add(vc.graceDuration)
 		return nil
 	}
 
-	vc.aeads[epoch] = aead
+	vc.aeads[epoch] = &voiceEpochAEAD{aead: aead}
 	vc.keys[epoch] = key
 	delete(vc.supersededExpiry, epoch)
+	delete(vc.purgedEpochs, epoch)
 
 	prev := vc.currentEpoch
 	hadPrev := vc.hasEpoch
@@ -338,6 +390,11 @@ func (vc *VoiceCipher) SetEpochKey(epoch uint16, key [KeySize]byte) error {
 		}
 		if uint16(vc.currentEpoch-ep) > 3 {
 			vc.purgeEpochLocked(ep)
+		}
+	}
+	for ep := range vc.purgedEpochs {
+		if uint16(vc.currentEpoch-ep) > 16 {
+			delete(vc.purgedEpochs, ep)
 		}
 	}
 	return nil
@@ -383,24 +440,27 @@ func (vc *VoiceCipher) EncryptVoice(channelID, senderPeerID uint64, seq uint16, 
 	vc.mu.RLock()
 	has := vc.hasEpoch
 	epoch = vc.currentEpoch
-	aead := vc.aeads[epoch]
+	entry := vc.aeads[epoch]
 	vc.mu.RUnlock()
-	if !has || aead == nil {
+	if !has || entry == nil || entry.aead == nil {
 		return 0, nil, ErrUnknownEpoch
 	}
+	if entry.txCount.Add(1) > MaxEncryptFramesPerEpoch {
+		return 0, nil, ErrEpochExhausted
+	}
 	nonce, aad := buildVoiceNonceAndAAD(channelID, senderPeerID, epoch, seq, timestamp, flags)
-	return epoch, aead.Seal(nil, nonce[:], plaintext, aad[:]), nil
+	return epoch, entry.aead.Seal(nil, nonce[:], plaintext, aad[:]), nil
 }
 
 // DecryptVoice opens an encrypted voice frame payload for the given epoch and metadata,
-// rejecting expired epochs and replayed/duplicate (sender, epoch, seq) frames.
+// rejecting expired epochs and replayed/duplicate (sender, epoch, seq, timestamp) frames.
 func (vc *VoiceCipher) DecryptVoice(channelID, senderPeerID uint64, epoch, seq uint16, timestamp uint32, flags uint16, ciphertext []byte) ([]byte, error) {
 	now := time.Now()
 	vc.mu.RLock()
-	aead := vc.aeads[epoch]
+	entry := vc.aeads[epoch]
 	exp, hasExp := vc.supersededExpiry[epoch]
 	vc.mu.RUnlock()
-	if aead == nil {
+	if entry == nil || entry.aead == nil {
 		return nil, ErrUnknownEpoch
 	}
 	if hasExp && now.After(exp) {
@@ -412,7 +472,7 @@ func (vc *VoiceCipher) DecryptVoice(channelID, senderPeerID uint64, epoch, seq u
 		return nil, ErrUnknownEpoch
 	}
 	nonce, aad := buildVoiceNonceAndAAD(channelID, senderPeerID, epoch, seq, timestamp, flags)
-	plain, err := aead.Open(nil, nonce[:], ciphertext, aad[:])
+	plain, err := entry.aead.Open(nil, nonce[:], ciphertext, aad[:])
 	if err != nil {
 		return nil, ErrDecryptFailed
 	}
@@ -440,7 +500,7 @@ func (vc *VoiceCipher) DecryptVoice(channelID, senderPeerID uint64, epoch, seq u
 		w = &voiceReplayWindow{}
 		vc.replay[rk] = w
 	}
-	ok := w.checkAndUpdate(seq)
+	ok := w.checkAndUpdate(seq, timestamp)
 	vc.mu.Unlock()
 	if !ok {
 		return nil, ErrReplayedFrame
