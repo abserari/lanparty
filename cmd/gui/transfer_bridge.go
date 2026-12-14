@@ -34,6 +34,83 @@ type ShortcutView struct {
 	RTTMs      int64  `json:"rtt_ms"`
 }
 
+// DroppedPathInfo describes a local file or directory dropped onto the Wails window.
+type DroppedPathInfo struct {
+	Path  string `json:"path"`
+	Name  string `json:"name"`
+	IsDir bool   `json:"is_dir"`
+	Size  int64  `json:"size"`
+}
+
+func (a *App) activeTransferCount() int {
+	a.mu.Lock()
+	tm := a.transferMgr
+	a.mu.Unlock()
+	if tm == nil {
+		return 0
+	}
+	n := 0
+	for _, tv := range tm.ActiveTransfers() {
+		switch tv.State {
+		case transfer.StatePending, transfer.StateProbing, transfer.StateTransferring:
+			n++
+		}
+	}
+	return n
+}
+
+func (a *App) handleNativeFileDrop(x, y int, paths []string) {
+	cleaned := make([]string, 0, len(paths))
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		cleaned = append(cleaned, p)
+	}
+	if len(cleaned) == 0 {
+		return
+	}
+	a.emit("app:file-drop", map[string]any{
+		"x":     x,
+		"y":     y,
+		"paths": cleaned,
+	})
+}
+
+// InspectDropPath validates and inspects a dropped local file or folder path for UI preview.
+func (a *App) InspectDropPath(rawPath string) (DroppedPathInfo, error) {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return DroppedPathInfo{}, errors.New("文件路径为空")
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return DroppedPathInfo{}, fmt.Errorf("解析路径失败: %w", err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return DroppedPathInfo{}, fmt.Errorf("无法读取文件或目录: %w", err)
+	}
+	name := filepath.Base(abs)
+	if name == "" || name == "." || name == string(filepath.Separator) {
+		name = abs
+	}
+	size := info.Size()
+	if info.IsDir() {
+		size = 0
+	}
+	return DroppedPathInfo{
+		Path:  abs,
+		Name:  name,
+		IsDir: info.IsDir(),
+		Size:  size,
+	}, nil
+}
+
 func (a *App) dialogContext() context.Context {
 	a.mu.Lock()
 	ctx := a.ctx

@@ -22,17 +22,23 @@ func main() {
 	}
 	err := wails.Run(&options.App{
 		Title:     title,
-		Width:     1160,
-		Height:    780,
-		MinWidth:  900,
-		MinHeight: 640,
+		Width:     1240,
+		Height:    800,
+		MinWidth:  960,
+		MinHeight: 660,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
-		BackgroundColour: options.NewRGB(18, 24, 32),
+		BackgroundColour: options.NewRGB(15, 19, 26),
 		OnStartup:        app.startup,
 		OnBeforeClose:    app.beforeClose,
 		OnShutdown:       app.shutdown,
+		DragAndDrop: &options.DragAndDrop{
+			EnableFileDrop:     true,
+			DisableWebViewDrop: true,
+			CSSDropProperty:    "--wails-drop-target",
+			CSSDropValue:       "drop",
+		},
 		Mac: &mac.Options{
 			TitleBar: mac.TitleBarDefault(),
 			About: &mac.AboutInfo{

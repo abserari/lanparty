@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>桌面端 GUI 在线预览 — LANParty</title>
+  <meta name="description" content="直接在浏览器中体验 LANParty 桌面端 GUI 真实前端：星型虚拟局域网拓扑、双模 E2EE 房间语音、房间共享架与高速直连传输、全局快捷键与白天/深色模式。">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="site.css">
+  <style>
+    .preview-hero {
+      padding: 28px 0 18px;
+    }
+    .preview-head-row {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .preview-head-row h1 {
+      margin: 6px 0 6px;
+      font-size: clamp(22px, 3vw, 30px);
+      letter-spacing: -0.02em;
+    }
+    .preview-head-row p {
+      margin: 0;
+      color: var(--text-secondary);
+      font-size: 14px;
+      max-width: 720px;
+    }
+    .preview-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin: 16px 0 12px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .preview-toolbar-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .preview-stage-wrap {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 0 20px 36px;
+    }
+    .window-shell {
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      background: #0f131a;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35);
+    }
+    .window-chrome {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 14px;
+      background: var(--surface-elev);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .window-dots {
+      display: inline-flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .window-dots span {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      display: inline-block;
+      background: var(--border-strong);
+    }
+    .window-dots span:nth-child(1) { background: #ef4444; opacity: 0.78; }
+    .window-dots span:nth-child(2) { background: #f59e0b; opacity: 0.78; }
+    .window-dots span:nth-child(3) { background: #22c55e; opacity: 0.78; }
+    .window-title {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .gui-frame {
+      display: block;
+      width: 100%;
+      height: 800px;
+      border: 0;
+      background: #0f131a;
+    }
+    .preview-tips {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 12px;
+      margin-top: 16px;
+    }
+    .preview-tip-card {
+      padding: 13px 15px;
+      border-radius: 11px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .preview-tip-card h3 {
+      margin: 0 0 5px;
+      font-size: 13.5px;
+    }
+    .preview-tip-card p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+    .kbd-inline {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+    }
+    @media (max-width: 900px) {
+      .preview-stage-wrap { padding: 0 10px 28px; }
+      .gui-frame { height: 740px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand-link" href="index.html">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <circle cx="12" cy="4" r="1.8"></circle>
+            <circle cx="19.5" cy="16.5" r="1.8"></circle>
+            <circle cx="4.5" cy="16.5" r="1.8"></circle>
+            <line x1="12" y1="9" x2="12" y2="5.8"></line>
+            <line x1="14.6" y1="13.5" x2="18" y2="15.5"></line>
+            <line x1="9.4" y1="13.5" x2="6" y2="15.5"></line>
+          </svg>
+        </span>
+        <span>LANParty</span>
+        <span class="brand-tag">LIVE GUI</span>
+      </a>
+
+      <nav class="site-nav" aria-label="主导航">
+        <a href="index.html">首页</a>
+        <a href="gui-preview.html" class="active">界面预览</a>
+        <a href="guide.html">使用手册</a>
+        <a href="how-it-works.html">穿透原理 Lab</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="themeToggle" class="btn btn-ghost btn-sm" type="button">白天模式</button>
+        <a class="btn btn-sm" href="https://github.com/ljyloi/lanparty" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">下载</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="preview-stage-wrap">
+      <section class="preview-hero">
+        <div class="preview-head-row">
+          <div>
+            <span class="section-kicker">LIVE DESKTOP GUI · DIRECT FROM CMD/GUI/FRONTEND/DIST</span>
+            <h1>桌面端 GUI 真实交互预览</h1>
+            <p>
+              下方嵌入的是仓库 <code>cmd/gui/frontend/dist/</code> 的真实桌面端前端代码（配合浏览器 Mock Wails 运行时），每次合入 <code>main</code> 都会自动同步部署。你可以直接点击体验拓扑折叠、语音模式、共享架、快捷键与白天/深色主题。
+            </p>
+          </div>
+          <a class="btn btn-sm" href="gui-demo/index.html" target="_blank" rel="noopener">新标签页全屏打开 ↗</a>
+        </div>
+
+        <div class="preview-toolbar" role="toolbar" aria-label="预览状态切换">
+          <div class="preview-toolbar-group">
+            <button id="btnModeRoom" class="btn btn-primary btn-sm" type="button">房间运行态 (#8848)</button>
+            <button id="btnModeLobby" class="btn btn-sm" type="button">开黑大厅态</button>
+          </div>
+          <div class="preview-toolbar-group">
+            <button id="btnSimDrop" class="btn btn-sm" type="button">模拟拖拽文件上架</button>
+            <button id="btnSimGuard" class="btn btn-sm" type="button">模拟防误关弹窗</button>
+            <button id="btnReloadFrame" class="btn btn-ghost btn-sm" type="button">重置演示数据</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="window-shell">
+        <div class="window-chrome">
+          <div class="window-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+          <span class="window-title">LANParty Desktop · 1240×800 · Wails v2 Frontend</span>
+          <span class="window-title">实时模拟运行中</span>
+        </div>
+        <iframe
+          id="guiFrame"
+          class="gui-frame"
+          src="gui-demo/index.html"
+          title="LANParty 桌面端 GUI 实时交互预览"
+        ></iframe>
+      </div>
+
+      <section class="preview-tips" aria-label="交互提示">
+        <div class="preview-tip-card">
+          <h3>零溢出成员表 &amp; 可折叠拓扑</h3>
+          <p>点击拓扑卡片右上角「收起」可为成员列表腾出全宽空间；点击成员右侧三个线性图标可分别测速、发文件或发整个目录。</p>
+        </div>
+        <div class="preview-tip-card">
+          <h3>一键口令 &amp; 双模 E2EE 语音</h3>
+          <p>遥测栏一键复制房号或 <code>LP1-...</code> 邀请口令；左侧语音 Dock 支持一键开闭麦、静音耳机、房主/VPS SFU 状态显示与待机折叠。</p>
+        </div>
+        <div class="preview-tip-card">
+          <h3>桌面级快捷键 &amp; 微提示音</h3>
+          <p>在窗口内支持 <span class="kbd-inline">Ctrl/Cmd+M</span> 闭麦、<span class="kbd-inline">Ctrl/Cmd+D</span> 静音耳机、<span class="kbd-inline">Ctrl/Cmd+K</span> 上架共享架 / 搜索大厅、<span class="kbd-inline">Ctrl/Cmd+,</span> 节点设置与 <span class="kbd-inline">Esc</span> 关弹窗。</p>
+        </div>
+        <div class="preview-tip-card">
+          <h3>原生拖拽上架 &amp; 全链路防误关</h3>
+          <p>点击上方「模拟拖拽文件上架」可预览自动识别分类的共享架发布弹窗；「模拟防误关弹窗」可体验房间/语音/传输三重守护。</p>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <span>LANParty · 开源虚拟局域网联机工具 · MIT / 开源自托管</span>
+      <div class="footer-links">
+        <a href="index.html">首页</a>
+        <a href="guide.html">使用手册</a>
+        <a href="how-it-works.html">原理实验室</a>
+        <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">下载 Releases</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="site.js"></script>
+  <script>
+    (function () {
+      const frame = document.getElementById('guiFrame');
+      const btnRoom = document.getElementById('btnModeRoom');
+      const btnLobby = document.getElementById('btnModeLobby');
+      const btnDrop = document.getElementById('btnSimDrop');
+      const btnGuard = document.getElementById('btnSimGuard');
+      const btnReload = document.getElementById('btnReloadFrame');
+
+      function post(payload) {
+        if (frame && frame.contentWindow) {
+          frame.contentWindow.postMessage(payload, '*');
+        }
+      }
+
+      function syncTheme() {
+        const theme = document.documentElement.getAttribute('data-theme') || 'dark';
+        post({ type: 'lp-preview-theme', theme });
+      }
+
+      function setActiveMode(mode) {
+        btnRoom.classList.toggle('btn-primary', mode === 'room');
+        btnLobby.classList.toggle('btn-primary', mode === 'lobby');
+        post({ type: 'lp-preview-mode', mode });
+      }
+
+      btnRoom.addEventListener('click', () => setActiveMode('room'));
+      btnLobby.addEventListener('click', () => setActiveMode('lobby'));
+      btnDrop.addEventListener('click', () => post({ type: 'lp-preview-drop' }));
+      btnGuard.addEventListener('click', () => post({ type: 'lp-preview-guard' }));
+      btnReload.addEventListener('click', () => {
+        frame.contentWindow.location.reload();
+        btnRoom.classList.add('btn-primary');
+        btnLobby.classList.remove('btn-primary');
+      });
+
+      frame.addEventListener('load', () => {
+        setTimeout(syncTheme, 120);
+      });
+
+      const observer = new MutationObserver(syncTheme);
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme'],
+      });
+    })();
+  </script>
+</body>
+</html>

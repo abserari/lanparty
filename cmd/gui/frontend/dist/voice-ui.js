@@ -534,14 +534,24 @@
     }
   }
 
-  function badgeIcon(mode) {
-    switch (mode) {
-      case 'host_lan':
-      case 'host_p2p': return '🟢 ';
-      case 'host_tunnel_relay': return '🟡 ';
-      case 'vps_sfu': return '🟠 ';
-      default: return '';
+  function renderBadgeContent(el, mode, text, isPreview) {
+    if (!el) return;
+    el.textContent = '';
+    if (isPreview) {
+      if (window.LPIcons) el.appendChild(window.LPIcons.create('mic', 11));
+      const sp = document.createElement('span');
+      sp.textContent = '离线试麦预览';
+      el.appendChild(sp);
+      return;
     }
+    if (mode === 'host_lan' || mode === 'host_p2p' || mode === 'host_tunnel_relay' || mode === 'vps_sfu') {
+      const dot = document.createElement('span');
+      dot.className = 'voice-dot-mini ' + (mode === 'vps_sfu' ? 'vps' : (mode === 'host_tunnel_relay' ? 'warn' : 'ok'));
+      el.appendChild(dot);
+    }
+    const sp = document.createElement('span');
+    sp.textContent = text || '未连接语音';
+    el.appendChild(sp);
   }
 
   function updatePeerLookup(peers) {
@@ -556,6 +566,11 @@
     const connected = !!voiceState.connected;
     const previewOnly = !connected && !!voiceState.local_preview_only;
 
+    const dockCard = $('voiceDockCard');
+    if (dockCard) {
+      dockCard.classList.toggle('compact', !connected && !previewOnly);
+    }
+
     const dot = $('voiceDockDot');
     if (dot) {
       dot.className = 'dot ' + (connected ? (badge.mode === 'vps_sfu' ? 'reconnecting' : 'online') : (previewOnly ? 'reconnecting' : ''));
@@ -567,7 +582,7 @@
       } else if (previewOnly) {
         chEl.textContent = '本地试麦中';
       } else {
-        chEl.textContent = '未加入语音';
+        chEl.textContent = '语音 · 待机';
       }
     }
     const leaveBtn = $('voiceLeaveBtn');
@@ -576,10 +591,8 @@
     const badgeEl = $('voiceRouteBadge');
     if (badgeEl) {
       badgeEl.className = badgeClass(badge.mode);
-      badgeEl.textContent = previewOnly
-        ? '🎙️ 离线试麦预览'
-        : (badgeIcon(badge.mode) + (badge.label || '未连接语音'));
-      badgeEl.title = badge.detail || '';
+      renderBadgeContent(badgeEl, badge.mode, badge.label || '未连接语音', previewOnly);
+      badgeEl.title = badge.detail || '点击查看或切换语音路由策略';
     }
     const rttEl = $('voiceRouteRTT');
     if (rttEl) {
@@ -592,8 +605,8 @@
     const detailEl = $('voiceRouteDetail');
     if (detailEl) {
       detailEl.textContent = previewOnly
-        ? '正在本地试麦（未发送至网络）· 可在设置中调节降噪与阈值'
-        : (badge.detail || '不进游戏也能在大厅开麦 · 房主掉线自动切 VPS 不断麦');
+        ? '本地试麦（未发往网络）· 可调节降噪与阈值'
+        : (badge.detail || '大厅直接开麦 · 房主掉线自动切 VPS 不断麦');
     }
 
     const meterWrap = $('voiceMicMeterWrap');
@@ -615,9 +628,7 @@
     const modalDesc = $('voiceModalRouteDesc');
     if (modalBadge) {
       modalBadge.className = badgeClass(badge.mode);
-      modalBadge.textContent = previewOnly
-        ? '🎙️ 离线试麦预览'
-        : (badgeIcon(badge.mode) + (badge.label || '未连接语音'));
+      renderBadgeContent(modalBadge, badge.mode, badge.label || '未连接语音', previewOnly);
     }
     if (modalDesc) {
       modalDesc.textContent = previewOnly
@@ -627,13 +638,28 @@
 
     const muteBtn = $('voiceMuteBtn');
     if (muteBtn) {
-      muteBtn.textContent = voiceState.muted ? '🔇 已闭麦' : '🎙️ 开麦';
+      if (window.LPIcons) {
+        window.LPIcons.setButton(muteBtn, voiceState.muted ? 'micOff' : 'mic', voiceState.muted ? '已闭麦' : '开麦', 12);
+      } else {
+        muteBtn.textContent = voiceState.muted ? '已闭麦' : '开麦';
+      }
       muteBtn.classList.toggle('btn-danger', !!voiceState.muted);
     }
     const deafBtn = $('voiceDeafenBtn');
     if (deafBtn) {
-      deafBtn.textContent = voiceState.deafened ? '🔕 已闭耳' : '🎧 收听';
+      if (window.LPIcons) {
+        window.LPIcons.setButton(deafBtn, voiceState.deafened ? 'headphonesOff' : 'headphones', voiceState.deafened ? '已闭耳' : '收听', 12);
+      } else {
+        deafBtn.textContent = voiceState.deafened ? '已闭耳' : '收听';
+      }
       deafBtn.classList.toggle('btn-danger', !!voiceState.deafened);
+    }
+    const settingsBtn = $('voiceSettingsBtn');
+    if (settingsBtn && !settingsBtn.dataset.iconInit) {
+      settingsBtn.dataset.iconInit = '1';
+      if (window.LPIcons) {
+        window.LPIcons.setButton(settingsBtn, 'sliders', '设置', 12);
+      }
     }
 
     // Room telemetry Voice cell
@@ -644,13 +670,16 @@
       const inThisRoomVoice = connected && st.room_code && voiceState.channel_id === st.room_code;
       if (inThisRoomVoice) {
         roomBtn.textContent = '退出语音';
-        roomSum.textContent = badgeIcon(badge.mode) + (badge.label || '已连麦');
+        roomSum.textContent = badge.label || '已连麦';
+        roomSum.className = 'metric-value ' + (badge.mode === 'vps_sfu' ? 'tone-warn' : 'tone-ok');
       } else if (connected) {
         roomBtn.textContent = '切到本房语音';
         roomSum.textContent = '在 ' + (voiceState.channel_title || voiceState.channel_id);
+        roomSum.className = 'metric-value tone-v6';
       } else {
         roomBtn.textContent = '加入语音';
         roomSum.textContent = '未入麦';
+        roomSum.className = 'metric-value';
       }
     }
   }
@@ -716,21 +745,31 @@
     const isMuted = !!muted || !!localMuted || !!deafened;
     pill.classList.toggle('speaking', isSpeaking);
     pill.classList.toggle('muted', isMuted);
+
+    let iconKey = 'volume';
+    let tip = '语音在线';
     if (localMuted) {
-      pill.textContent = '🔇';
-      pill.title = '本地已屏蔽';
+      iconKey = 'volumeMute';
+      tip = '本地已屏蔽';
     } else if (deafened) {
-      pill.textContent = '🔕';
-      pill.title = '已闭耳';
+      iconKey = 'headphonesOff';
+      tip = '已闭耳';
     } else if (muted) {
-      pill.textContent = '🔇';
-      pill.title = '已闭麦';
+      iconKey = 'micOff';
+      tip = '已闭麦';
     } else if (isSpeaking) {
-      pill.textContent = '🔊';
-      pill.title = '正在说话';
-    } else {
-      pill.textContent = '🔊';
-      pill.title = '语音在线';
+      iconKey = 'volume';
+      tip = '正在说话';
+    }
+    pill.title = tip;
+    if (pill.dataset.iconKey !== iconKey) {
+      pill.dataset.iconKey = iconKey;
+      pill.textContent = '';
+      if (window.LPIcons) {
+        pill.appendChild(window.LPIcons.create(iconKey, 11));
+      } else {
+        pill.textContent = isMuted ? 'OFF' : 'ON';
+      }
     }
   }
 
@@ -769,7 +808,13 @@
     const head = document.createElement('div');
     head.className = 'voice-active-members-head';
     const leftTitle = document.createElement('span');
-    leftTitle.textContent = '🎙️ 当前语音频道成员 · ' + (voiceState.channel_title || voiceState.channel_id) + ' (' + (peers.length + 1) + ' 人)';
+    leftTitle.style.display = 'inline-flex';
+    leftTitle.style.alignItems = 'center';
+    leftTitle.style.gap = '6px';
+    if (window.LPIcons) leftTitle.appendChild(window.LPIcons.create('mic', 13));
+    const titleTxt = document.createElement('span');
+    titleTxt.textContent = '当前语音频道成员 · ' + (voiceState.channel_title || voiceState.channel_id) + ' (' + (peers.length + 1) + ' 人)';
+    leftTitle.appendChild(titleTxt);
     head.appendChild(leftTitle);
     const leaveMini = document.createElement('button');
     leaveMini.type = 'button';
@@ -865,11 +910,17 @@
       const head = document.createElement('div');
       head.className = 'voice-channel-head';
       const title = document.createElement('strong');
-      title.textContent = (ch.has_password ? '🔒 ' : '🔊 ') + (ch.title || ch.channel_id);
+      if (window.LPIcons) {
+        title.appendChild(window.LPIcons.create(ch.has_password ? 'lock' : 'volume', 13));
+      }
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = ch.title || ch.channel_id;
+      title.appendChild(titleSpan);
+
       const pill = document.createElement('span');
       const isHostHub = ch.active_hub === 'host';
       pill.className = isHostHub ? 'voice-badge host-p2p' : 'voice-badge vps-sfu';
-      pill.textContent = isHostHub ? '🟢 房主网络' : '🟠 VPS 中转';
+      renderBadgeContent(pill, isHostHub ? 'host_p2p' : 'vps_sfu', isHostHub ? '房主网络' : 'VPS 中转', false);
       head.appendChild(title);
       head.appendChild(pill);
       card.appendChild(head);
@@ -885,7 +936,10 @@
       if (lockedOut) {
         const lockBadge = document.createElement('span');
         lockBadge.className = 'voice-lock-badge';
-        lockBadge.textContent = '🔒 加密房间';
+        if (window.LPIcons) lockBadge.appendChild(window.LPIcons.create('lock', 11));
+        const lockTxt = document.createElement('span');
+        lockTxt.textContent = '加密房间';
+        lockBadge.appendChild(lockTxt);
         lockBadge.title = '该语音频道属于加密游戏房间，请先输入房间密码进入房间后再加入语音';
         actions.appendChild(lockBadge);
       } else {
@@ -940,6 +994,7 @@
       });
       applyVoiceSnapshot(snap);
       await audioBridge.start();
+      if (window.LPSound) window.LPSound.voiceJoin();
       if (app()) app().showToast('已加入语音：' + (snap.channel_title || channelID));
       refreshLobbyChannels();
     } catch (err) {
@@ -948,11 +1003,13 @@
   }
 
   async function leaveVoice() {
+    const wasConnected = !!voiceState.connected;
     pttFallbackDown = false;
     audioBridge.stop();
     if (!backend() || typeof backend().LeaveVoiceChannel !== 'function') return;
     try {
       await backend().LeaveVoiceChannel();
+      if (wasConnected && window.LPSound) window.LPSound.voiceLeave();
       const snap = await backend().VoiceState();
       applyVoiceSnapshot(snap);
       if (snap && snap.local_preview_only) {
@@ -1004,13 +1061,15 @@
   // Tight UI integration: decorate each Room Member row (including self!) with inline speaking ring + 0%~200% volume slider!
   function decorateMemberRow(row, nameTd, m) {
     if (!voiceState.connected) return;
+    const idHost = nameTd.querySelector('.member-id-wrap') || nameTd;
 
     if (m.is_self) {
       const selfPill = document.createElement('span');
       selfPill.className = 'voice-member-dot';
+      selfPill.style.marginLeft = '0';
       selfPill.setAttribute('data-voice-self-dot', '1');
       applyPillAppearance(selfPill, voiceState.local_speaking, voiceState.muted, voiceState.deafened, false);
-      nameTd.appendChild(selfPill);
+      idHost.appendChild(selfPill);
       return;
     }
 
@@ -1019,9 +1078,10 @@
 
     const pill = document.createElement('span');
     pill.className = 'voice-member-dot';
+    pill.style.marginLeft = '0';
     pill.setAttribute('data-voice-peer-dot', String(m.peer_id));
     applyPillAppearance(pill, p.speaking, p.muted, p.deafened, p.local_muted);
-    nameTd.appendChild(pill);
+    idHost.appendChild(pill);
 
     nameTd.appendChild(buildPeerVolumeControls(m.peer_id, p));
   }
@@ -1247,20 +1307,42 @@
         }
       });
     }
+    async function toggleMuteAction() {
+      if (!voiceState.connected) {
+        if (app()) app().showToast('当前未加入语音频道');
+        return;
+      }
+      if (!backend() || typeof backend().SetVoiceMuted !== 'function') return;
+      try {
+        const snap = await backend().SetVoiceMuted(!voiceState.muted);
+        applyVoiceSnapshot(snap);
+        if (app()) app().showToast(snap.muted ? '已闭麦' : '已开麦');
+      } catch (err) {
+        if (app()) app().showToast('切换麦克风失败：' + (err && err.message ? err.message : err), true);
+      }
+    }
+    async function toggleDeafenAction() {
+      if (!voiceState.connected) {
+        if (app()) app().showToast('当前未加入语音频道');
+        return;
+      }
+      if (!backend() || typeof backend().SetVoiceDeafened !== 'function') return;
+      try {
+        const snap = await backend().SetVoiceDeafened(!voiceState.deafened);
+        applyVoiceSnapshot(snap);
+        if (app()) app().showToast(snap.deafened ? '已闭耳' : '已恢复收听');
+      } catch (err) {
+        if (app()) app().showToast('切换耳机静音失败：' + (err && err.message ? err.message : err), true);
+      }
+    }
+    window._lpVoiceToggleMute = toggleMuteAction;
+    window._lpVoiceToggleDeafen = toggleDeafenAction;
+
     if ($('voiceLeaveBtn')) $('voiceLeaveBtn').addEventListener('click', leaveVoice);
-    if ($('voiceMuteBtn')) {
-      $('voiceMuteBtn').addEventListener('click', async function () {
-        if (!backend() || typeof backend().SetVoiceMuted !== 'function') return;
-        applyVoiceSnapshot(await backend().SetVoiceMuted(!voiceState.muted));
-      });
-    }
-    if ($('voiceDeafenBtn')) {
-      $('voiceDeafenBtn').addEventListener('click', async function () {
-        if (!backend() || typeof backend().SetVoiceDeafened !== 'function') return;
-        applyVoiceSnapshot(await backend().SetVoiceDeafened(!voiceState.deafened));
-      });
-    }
+    if ($('voiceMuteBtn')) $('voiceMuteBtn').addEventListener('click', toggleMuteAction);
+    if ($('voiceDeafenBtn')) $('voiceDeafenBtn').addEventListener('click', toggleDeafenAction);
     if ($('voiceSettingsBtn')) $('voiceSettingsBtn').addEventListener('click', openVoiceSettingsModal);
+    if ($('voiceQuickSettingsBtn')) $('voiceQuickSettingsBtn').addEventListener('click', openVoiceSettingsModal);
     if ($('voiceRouteBadge')) $('voiceRouteBadge').addEventListener('click', openVoiceSettingsModal);
     if ($('closeVoiceSettings')) {
       $('closeVoiceSettings').addEventListener('click', function () { $('voiceSettingsModal').hidden = true; });
@@ -1337,6 +1419,7 @@
           const key = badge.mode + '|' + badge.toast_message;
           if (key !== lastRouteToastKey) {
             lastRouteToastKey = key;
+            if (badge.mode === 'vps_sfu' && window.LPSound) window.LPSound.voiceFailover();
             if (app()) app().showToast(badge.toast_message, badge.mode === 'vps_sfu');
           }
         }
@@ -1378,6 +1461,8 @@
     init: safeInit,
     refreshLobbyChannels: refreshLobbyChannels,
     decorateMemberRow: decorateMemberRow,
+    toggleMute: function () { if (window._lpVoiceToggleMute) window._lpVoiceToggleMute(); },
+    toggleDeafen: function () { if (window._lpVoiceToggleDeafen) window._lpVoiceToggleDeafen(); },
     isDraggingVolumeSlider: function () { return !!draggingSliderPeerID; },
     markDeferredMemberRender: function () { deferredMemberRender = true; },
     onRoomStatusChange: function () {

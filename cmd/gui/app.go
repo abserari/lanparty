@@ -191,6 +191,11 @@ func (a *App) startup(ctx context.Context) {
 	a.mu.Lock()
 	a.ctx = ctx
 	a.mu.Unlock()
+	if ctx != nil {
+		wailsruntime.OnFileDrop(ctx, func(x, y int, paths []string) {
+			a.handleNativeFileDrop(x, y, paths)
+		})
+	}
 }
 
 func (a *App) beforeClose(ctx context.Context) (prevent bool) {
@@ -200,13 +205,29 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 	roomCode := a.status.RoomCode
 	role := a.status.Role
 	a.mu.Unlock()
-	if !running || force {
+
+	if force {
+		return false
+	}
+
+	var inVoice bool
+	var voiceChan string
+	if a.voice != nil {
+		inVoice, voiceChan = a.voice.activeChannelInfo()
+	}
+	activeTransfers := a.activeTransferCount()
+
+	if !running && !inVoice && activeTransfers == 0 {
 		return false
 	}
 	if ctx != nil {
-		wailsruntime.EventsEmit(ctx, "app:confirm-close", map[string]string{
-			"room_code": roomCode,
-			"role":      role,
+		wailsruntime.EventsEmit(ctx, "app:confirm-close", map[string]any{
+			"room_code":        roomCode,
+			"role":             role,
+			"in_room":          running,
+			"in_voice":         inVoice,
+			"voice_channel":    voiceChan,
+			"active_transfers": activeTransfers,
 		})
 	}
 	return true

@@ -122,7 +122,7 @@ html, body {
 /* App Shell */
 .app-shell {
   display: grid;
-  grid-template-columns: 216px minmax(0, 1fr);
+  grid-template-columns: 228px minmax(0, 1fr);
   height: 100vh;
   overflow: hidden;
 }
@@ -134,8 +134,8 @@ html, body {
   justify-content: space-between;
   background: var(--bg-elevated);
   border-right: 1px solid var(--border);
-  padding: 14px 12px 12px;
-  gap: 12px;
+  padding: 13px 11px 11px;
+  gap: 10px;
   height: 100vh;
   overflow-y: auto;
 }
@@ -1982,7 +1982,7 @@ input[type="number"]:focus {
 }
 
 
-/* Prevent long <select> options from overflowing 2-column modal grids & ensure full member table visibility at 1160-1280px */
+/* Prevent long <select> options from overflowing 2-column modal grids */
 .field select {
   width: 100%;
   max-width: 100%;
@@ -1991,8 +1991,353 @@ input[type="number"]:focus {
   text-overflow: ellipsis;
 }
 
-@media (max-width: 1360px) {
+/* === Precision GUI Polish v2 === */
+.lp-ico {
+  flex: 0 0 auto;
+  display: inline-block;
+  vertical-align: -2px;
+}
+
+.metric-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Compact 1-line standby Voice Dock (expands smoothly when connected or previewing) */
+.voice-dock-card {
+  margin-bottom: 0;
+  padding: 9px 10px;
+  gap: 7px;
+  transition: border-color .16s ease, background .16s ease;
+}
+
+.voice-dock-card.compact {
+  padding: 8px 10px;
+  gap: 0;
+}
+
+.voice-dock-card.compact .voice-dock-expandable {
+  display: none;
+}
+
+.voice-dock-card:not(.compact) {
+  border-color: color-mix(in srgb, var(--ok) 32%, var(--border));
+}
+
+.voice-dock-card:not(.compact) #voiceQuickSettingsBtn {
+  display: none;
+}
+
+.voice-dock-expandable {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.voice-dock-top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.icon-btn-xs {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+
+.icon-btn-xs:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.voice-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 5px;
+  font-size: 11px;
+}
+
+/* Side-by-side Topology + Members starting at 1080px, with 1-click Topology collapse */
+.live-grid {
+  grid-template-columns: minmax(224px, 256px) minmax(0, 1fr);
+}
+
+.live-grid.topo-collapsed {
+  grid-template-columns: 1fr;
+}
+
+.topo-panel.collapsed {
+  padding-top: 9px;
+  padding-bottom: 9px;
+}
+
+.topo-panel.collapsed .topo-panel-head {
+  margin-bottom: 0;
+}
+
+.topo-panel.collapsed .topo-stage {
+  display: none;
+}
+
+@media (max-width: 1080px) {
   .live-grid {
     grid-template-columns: 1fr;
   }
 }
+
+/* Compact 5-column zero-horizontal-scroll Room Member Table */
+.members-table th,
+.members-table td {
+  padding: 6.5px 8px;
+}
+
+.member-ip-cell {
+  font-size: 12px;
+}
+
+.member-id-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.member-name-text {
+  font-weight: 550;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 112px;
+}
+
+.members-table .inline-vol-row {
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.members-table .inline-vol-slider {
+  width: 60px;
+}
+
+.member-net-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.member-net-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+}
+
+.nat-mini {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+}
+.nat-mini.public { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 32%, var(--border)); background: var(--ok-soft); }
+.nat-mini.good { color: var(--v6); border-color: color-mix(in srgb, var(--v6) 30%, var(--border)); background: var(--v6-soft); }
+.nat-mini.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 32%, var(--border)); background: var(--warn-soft); }
+.nat-mini.hard { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 32%, var(--border)); background: var(--danger-soft); }
+
+.member-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.member-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+}
+
+.member-rate-sub {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+/* Speaking pulse indicator & icon alignment */
+.voice-dot-mini {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: 0 0 auto;
+}
+.voice-dot-mini.ok { background: var(--ok); }
+.voice-dot-mini.warn { background: var(--warn); }
+.voice-dot-mini.vps { background: #f97316; }
+
+.voice-member-dot {
+  gap: 3px;
+  padding: 2px 5px;
+  height: 20px;
+  line-height: 1;
+}
+
+.voice-member-dot.speaking {
+  color: var(--ok);
+}
+
+.shelf-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.shelf-owner {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.voice-channel-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-channel-card {
+  transition: border-color .14s ease, background .14s ease, transform .1s ease;
+}
+
+.voice-channel-card:hover {
+  border-color: var(--border-strong);
+}
+
+.shelf-card {
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+
+.shelf-card:hover {
+  border-color: var(--border-strong);
+}
+
+/* Modal subtle entrance */
+.modal-card {
+  animation: lpModalIn 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes lpModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Native Wails File Drag-and-Drop Zone & Overlay */
+.wails-drop-zone {
+  --wails-drop-target: drop;
+}
+
+.file-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 260;
+  background: rgb(9 11 15 / 72%);
+  backdrop-filter: blur(5px);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  pointer-events: none;
+}
+
+.file-drop-overlay[hidden] {
+  display: none;
+}
+
+.file-drop-card {
+  width: min(440px, 100%);
+  padding: 32px 26px;
+  border-radius: 16px;
+  border: 2px dashed var(--accent);
+  background: var(--surface);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  box-shadow: var(--shadow-md);
+}
+
+.file-drop-card svg {
+  color: var(--accent);
+}
+
+.file-drop-card strong {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.file-drop-card span {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Swiss Light Theme Contrast & Depth Calibration */
+:root[data-theme="light"] .voice-badge.vps-sfu {
+  background: rgb(234 88 12 / 11%);
+  color: #c2410c;
+  border-color: rgb(234 88 12 / 34%);
+}
+
+:root[data-theme="light"] .voice-dot-mini.vps {
+  background: #ea580c;
+}
+
+:root[data-theme="light"] .voice-channel-card.active {
+  background: rgb(5 150 105 / 8%);
+  border-color: rgb(5 150 105 / 45%);
+}
+
+:root[data-theme="light"] .voice-active-member-row,
+:root[data-theme="light"] .shelf-card,
+:root[data-theme="light"] .transfer-row {
+  background: #ffffff;
+  border-color: var(--border);
+}
+
+:root[data-theme="light"] .transfer-bar {
+  background: #e2e8f0;
+}
+
+:root[data-theme="light"] .modal-backdrop {
+  background: rgb(15 23 42 / 38%);
+}
+
+:root[data-theme="light"] .file-drop-overlay {
+  background: rgb(241 245 249 / 78%);
+}
+

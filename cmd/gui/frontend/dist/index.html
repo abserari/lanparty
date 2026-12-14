@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LANParty — 虚拟局域网联机大厅</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2338bdf8' stroke-width='2'%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3Ccircle cx='12' cy='4' r='1.8'/%3E%3Ccircle cx='19.5' cy='16.5' r='1.8'/%3E%3Ccircle cx='4.5' cy='16.5' r='1.8'/%3E%3Cline x1='12' y1='9' x2='12' y2='5.8'/%3E%3Cline x1='14.6' y1='13.5' x2='18' y2='15.5'/%3E%3Cline x1='9.4' y1='13.5' x2='6' y2='15.5'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app-shell wails-drop-zone">
     <aside class="sidebar">
       <div>
         <div class="brand">
@@ -47,27 +48,34 @@
       </div>
 
       <div class="sidebar-footer">
-        <!-- Persistent KOOK-style Voice Dock (works in Lobby & Active Room) -->
-        <div id="voiceDockCard" class="voice-dock-card">
+        <!-- Persistent Precision Voice Dock (compact 1-line standby when disconnected, expands live when active) -->
+        <div id="voiceDockCard" class="voice-dock-card compact">
           <div class="voice-dock-top">
             <span class="voice-dock-title">
               <span id="voiceDockDot" class="dot"></span>
               <span id="voiceDockChannel">未加入语音</span>
             </span>
-            <button id="voiceLeaveBtn" class="btn btn-danger btn-xs" type="button" hidden>断麦</button>
+            <div class="voice-dock-top-actions">
+              <button id="voiceQuickSettingsBtn" class="btn icon-btn-xs" type="button" title="语音与降噪设置">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line></svg>
+              </button>
+              <button id="voiceLeaveBtn" class="btn btn-danger btn-xs" type="button" hidden title="退出当前语音频道">断麦</button>
+            </div>
           </div>
-          <div class="voice-route-row">
-            <span id="voiceRouteBadge" class="voice-badge disconnected" title="语音传输网络状态">未连接语音</span>
-            <span id="voiceRouteRTT" class="mono muted voice-rtt"></span>
-          </div>
-          <div id="voiceRouteDetail" class="voice-dock-detail">不进游戏也能在大厅开麦 · 房主掉线自动切 VPS 不断麦</div>
-          <div id="voiceMicMeterWrap" class="voice-meter-bar" hidden>
-            <div id="voiceMicMeterFill" class="voice-meter-fill"></div>
-          </div>
-          <div class="voice-dock-controls">
-            <button id="voiceMuteBtn" class="btn btn-xs" type="button" title="闭麦 / 开麦">🎙️ 开麦</button>
-            <button id="voiceDeafenBtn" class="btn btn-xs" type="button" title="闭耳 / 恢复收听">🎧 收听</button>
-            <button id="voiceSettingsBtn" class="btn btn-xs" type="button" title="语音与降噪设置">⚙️ 设置</button>
+          <div class="voice-dock-expandable">
+            <div class="voice-route-row">
+              <span id="voiceRouteBadge" class="voice-badge disconnected" title="点击查看或切换语音路由策略">未连接语音</span>
+              <span id="voiceRouteRTT" class="mono muted voice-rtt"></span>
+            </div>
+            <div id="voiceRouteDetail" class="voice-dock-detail">大厅直接开麦 · 房主掉线自动切 VPS 不断麦</div>
+            <div id="voiceMicMeterWrap" class="voice-meter-bar" hidden>
+              <div id="voiceMicMeterFill" class="voice-meter-fill"></div>
+            </div>
+            <div class="voice-dock-controls">
+              <button id="voiceMuteBtn" class="btn btn-xs voice-ctrl-btn" type="button" title="闭麦 / 开麦 (Ctrl+M)">开麦</button>
+              <button id="voiceDeafenBtn" class="btn btn-xs voice-ctrl-btn" type="button" title="闭耳 / 恢复收听 (Ctrl+D)">收听</button>
+              <button id="voiceSettingsBtn" class="btn btn-xs voice-ctrl-btn" type="button" title="语音与降噪设置">设置</button>
+            </div>
           </div>
         </div>
 
@@ -83,14 +91,18 @@
         </div>
 
         <div class="sidebar-action-row">
-          <button id="openSettingsModal" class="btn sidebar-settings-btn" type="button">
+          <button id="openSettingsModal" class="btn sidebar-settings-btn" type="button" title="节点与玩家设置 (Ctrl+,)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
-            <span>节点与玩家设置</span>
+            <span>节点设置</span>
+          </button>
+          <button id="soundToggleBtn" class="btn icon-btn" type="button" aria-label="切换提示音" title="提示音：已开启（点击静音）">
+            <svg id="soundIconOn" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>
+            <svg id="soundIconOff" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M13.73 21a2 2 0 0 1-3.46 0"></path><path d="M18.63 13A17.89 17.89 0 0 1 18 8"></path><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"></path><path d="M18 8a6 6 0 0 0-9.33-5"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
           </button>
           <button id="themeToggleBtn" class="btn icon-btn" type="button" aria-label="切换主题" title="切换主题">
-            <svg id="themeIconDark" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
-            <svg id="themeIconLight" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
-            <svg id="themeIconAuto" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 3v18"></path><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"></path></svg>
+            <svg id="themeIconDark" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+            <svg id="themeIconLight" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+            <svg id="themeIconAuto" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 3v18"></path><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"></path></svg>
           </button>
         </div>
       </div>
@@ -160,7 +172,7 @@
           <!-- Startup Signaling & Local Network Overview -->
           <div class="telemetry-strip three" id="lobbyStatusStrip">
             <div class="metric-cell">
-              <span class="metric-label">信令节点 <button id="openSettingsQuick" class="copy-mini" type="button">设置</button> <button id="disconnectNodeQuick" class="copy-mini" type="button" hidden>断开</button></span>
+              <span class="metric-label">信令节点 <span class="metric-actions"><button id="openSettingsQuick" class="copy-mini" type="button">设置</button><button id="disconnectNodeQuick" class="copy-mini" type="button" hidden>断开</button></span></span>
               <span id="lobbySigState" class="metric-value">未配置</span>
               <span id="lobbySigHost" class="metric-sub">请先配置信令服务器</span>
             </div>
@@ -176,15 +188,15 @@
             </div>
           </div>
 
-          <!-- Pre-Game Lobby Voice Channels ("不进游戏也能聊") -->
+          <!-- Pre-Game Lobby Voice Channels -->
           <section class="panel" id="lobbyVoicePanel">
             <div class="panel-header">
               <div class="panel-title">
                 <h3>开黑语音频道</h3>
-                <span class="panel-kicker">不进游戏也能聊 · 无需管理员权限 · 端到端加密</span>
+                <span class="panel-kicker">E2EE · 零 TUN 权限 · 不进游戏也能聊</span>
               </div>
               <div class="panel-actions">
-                <input id="newVoiceRoomTitle" placeholder="自定义语音房名（可选）" style="width: 195px;">
+                <input id="newVoiceRoomTitle" placeholder="自定义语音房名（可选）" style="width: 188px;">
                 <button id="createLobbyVoiceBtn" class="btn btn-sm btn-primary" type="button">+ 新建语音房</button>
                 <button id="refreshVoiceChannelsBtn" class="btn btn-sm" type="button">刷新</button>
               </div>
@@ -203,7 +215,7 @@
                 <span id="lobbyRoomCountBadge" class="panel-kicker">LIVE LOBBY</span>
               </div>
               <div class="panel-actions">
-                <input id="lobbyFilter" placeholder="搜索房间号 / 游戏 / 房主..." style="width: 210px;">
+                <input id="lobbyFilter" placeholder="搜索房号 / 游戏 / 房主 (Ctrl+K)" style="width: 224px;">
                 <button id="refreshRooms" class="btn btn-sm" type="button">刷新列表</button>
                 <button id="toggleCreateRoom" class="btn btn-primary" type="button">+ 创建房间</button>
               </div>
@@ -242,12 +254,12 @@
               <span id="statusRole" class="metric-sub">待分配</span>
             </div>
             <div class="metric-cell">
-              <span class="metric-label">房主 HUB IP <button id="copyHostIP" class="copy-mini" disabled>复制</button> <button id="pingHostBtn" class="copy-mini" disabled>测速</button></span>
+              <span class="metric-label">房主 HUB IP <span class="metric-actions"><button id="copyHostIP" class="copy-mini" disabled>复制</button><button id="pingHostBtn" class="copy-mini" disabled>测速</button></span></span>
               <span id="statusHostIP" class="metric-value">-</span>
               <span class="metric-sub">游戏直连目标地址</span>
             </div>
             <div class="metric-cell">
-              <span class="metric-label">当前房间 <button id="copyRoomCode" class="copy-mini" disabled>复制号</button> <button id="copyInviteCode" class="copy-mini accent" disabled>复制口令</button></span>
+              <span class="metric-label">当前房间 <span class="metric-actions"><button id="copyRoomCode" class="copy-mini" disabled>房号</button><button id="copyInviteCode" class="copy-mini accent" disabled>口令</button></span></span>
               <span id="statusRoom" class="metric-value">-</span>
               <span id="statusPeerID" class="metric-sub">Peer -</span>
             </div>
@@ -259,23 +271,24 @@
             </div>
           </div>
 
-          <!-- Live Topology & Members -->
-          <div class="live-grid">
-            <section class="panel">
-              <div class="panel-header">
+          <!-- Live Topology & Members (Side-by-side at >=1100px, topology collapsible) -->
+          <div id="roomLiveGrid" class="live-grid">
+            <section id="topoPanel" class="panel topo-panel">
+              <div class="panel-header topo-panel-head">
                 <div class="panel-title">
                   <h3>虚拟局域网拓扑</h3>
+                  <span class="panel-kicker">HUB + /32</span>
                 </div>
-                <span class="panel-kicker">HUB + SHORTCUT</span>
+                <button id="toggleTopoBtn" class="copy-mini" type="button" title="收起或展开网络拓扑图">收起</button>
               </div>
-              <div class="topo-stage">
-                <svg id="topologySvg" class="topo-svg" viewBox="0 0 320 210" role="img" aria-label="星型网络拓扑图"></svg>
+              <div id="topoBody" class="topo-stage">
+                <svg id="topologySvg" class="topo-svg" viewBox="0 0 320 232" role="img" aria-label="星型网络拓扑图"></svg>
                 <div class="topo-legend">
                   <span class="legend-item"><span class="legend-line lan"></span>LAN</span>
-                  <span class="legend-item"><span class="legend-line v6"></span>IPv6 4o6</span>
-                  <span class="legend-item"><span class="legend-line v4"></span>IPv4 NAT</span>
+                  <span class="legend-item"><span class="legend-line v6"></span>IPv6</span>
+                  <span class="legend-item"><span class="legend-line v4"></span>IPv4</span>
                   <span class="legend-item"><span class="legend-line shortcut"></span>临时直连</span>
-                  <span class="legend-item"><span class="legend-line relay"></span>VPS 中继</span>
+                  <span class="legend-item"><span class="legend-line relay"></span>中继</span>
                 </div>
               </div>
             </section>
@@ -283,18 +296,18 @@
             <section class="panel">
               <div class="panel-header">
                 <div class="panel-title">
-                  <h3>房间成员 · 语音调音与链路</h3>
+                  <h3>房间成员 · 语音与链路</h3>
                   <span id="trafficSummary" class="panel-kicker"></span>
                 </div>
                 <span id="memberSummary" class="panel-kicker">0 ONLINE</span>
               </div>
               <div class="table-wrap">
-                <table>
+                <table class="members-table">
                   <thead>
-                    <tr><th>玩家 · 语音音量</th><th>虚拟 IP</th><th>网络类型</th><th>状态</th><th>传输路径</th><th>延迟 / 抖动</th><th>操作</th></tr>
+                    <tr><th>玩家 · 语音</th><th>虚拟 IP</th><th>链路 / NAT</th><th>延迟 / 抖动</th><th>操作</th></tr>
                   </thead>
                   <tbody id="membersBody">
-                    <tr><td colspan="7" class="muted">正在同步房间成员与传输路径...</td></tr>
+                    <tr><td colspan="5" class="muted">正在同步房间成员与传输路径...</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -305,8 +318,16 @@
           <section class="panel" id="roomCollabPanel">
             <div class="panel-header collab-head">
               <div class="collab-tabs">
-                <button id="tabShelfBtn" class="collab-tab active" type="button">📦 房间共享架 <span id="shelfCountBadge" class="nav-count">0</span></button>
-                <button id="tabTransfersBtn" class="collab-tab" type="button">⚡ 传输队列 <span id="transferCountBadge" class="nav-count">0</span></button>
+                <button id="tabShelfBtn" class="collab-tab active" type="button">
+                  <svg class="lp-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>
+                  <span>房间共享架</span>
+                  <span id="shelfCountBadge" class="nav-count">0</span>
+                </button>
+                <button id="tabTransfersBtn" class="collab-tab" type="button">
+                  <svg class="lp-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+                  <span>传输队列</span>
+                  <span id="transferCountBadge" class="nav-count">0</span>
+                </button>
               </div>
               <div class="panel-actions collab-actions">
                 <label class="inline-check" title="开启后大文件传输自动保守限速，避免影响局域网游戏延迟与语音">
@@ -324,7 +345,7 @@
 
             <div id="shelfTabBody" class="collab-body">
               <div id="shelfList" class="shelf-grid">
-                <div class="muted" style="font-size:12px;">共享架暂无内容。房主或成员可将游戏本体、Mod 整合包、联机存档上架，全房成员按需直连下载或增量同步，零公网存储。</div>
+                <div class="muted" style="font-size:12px;">共享架暂无内容。直接把游戏本体、Mod 整合包或联机存档拖入此窗口，或点击右上角「+ 上架游戏 / 文件」，全房成员即可按需直连下载或增量同步。</div>
               </div>
             </div>
 
@@ -334,7 +355,7 @@
                 <button id="clearCompletedTransfersBtn" class="btn btn-xs" type="button" disabled>清理已完成</button>
               </div>
               <div id="transferList" class="transfer-list">
-                <div class="muted" style="font-size:12px;">暂无进行中或历史传输任务。可在成员列表点击「发文件 / 发文件夹」或从「房间共享架」下载。</div>
+                <div class="muted" style="font-size:12px;">暂无进行中或历史传输任务。可在成员列表点击「文件 / 文件夹」直传，或将本地文件直接拖入窗口上架。</div>
               </div>
             </div>
           </section>
@@ -485,6 +506,9 @@
         <button class="chip-btn" type="button" data-preset-game="Stardew Valley" data-preset-port="24642">星露谷 <span class="port">24642</span></button>
         <button class="chip-btn" type="button" data-preset-game="Terraria" data-preset-port="7777">泰拉瑞亚 <span class="port">7777</span></button>
         <button class="chip-btn" type="button" data-preset-game="Don't Starve Together" data-preset-port="10999">饥荒 <span class="port">10999</span></button>
+        <button class="chip-btn" type="button" data-preset-game="CS2" data-preset-port="27015">CS2 <span class="port">27015</span></button>
+        <button class="chip-btn" type="button" data-preset-game="Left 4 Dead 2" data-preset-port="27015">求生之路 2 <span class="port">27015</span></button>
+        <button class="chip-btn" type="button" data-preset-game="Sunshine / Moonlight" data-preset-port="47989">串流 Sunshine <span class="port">47989</span></button>
       </div>
       <div class="form-grid two">
         <div class="field">
@@ -784,7 +808,17 @@
     </div>
   </div>
 
+  <!-- Native File Drag-and-Drop Overlay -->
+  <div id="fileDropOverlay" class="file-drop-overlay" hidden aria-hidden="true">
+    <div class="file-drop-card">
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+      <strong>松手即可上架到房间共享架</strong>
+      <span>支持单个大文件、Mod 整合包或完整游戏目录 · 零公网存储</span>
+    </div>
+  </div>
+
   <div id="toast" class="toast" hidden></div>
+  <script src="ui-kit.js"></script>
   <script src="app.js"></script>
   <script src="voice-ui.js"></script>
   <script src="transfer-ui.js"></script>
