@@ -1557,7 +1557,6 @@ function updateStatus(status) {
   $('copyLocalIP').disabled = !running || !status.assigned_ip;
   $('copyRoomCode').disabled = !running || !status.room_code;
   $('copyInviteCode').disabled = !running || !status.invite_code;
-  if ($('showInviteQRBtn')) $('showInviteQRBtn').disabled = !running || !status.invite_code;
   $('copyHostIP').disabled = !running;
   $('pingHostBtn').disabled = !running || status.role === 'host';
   $('startHost').disabled = running;
@@ -1923,40 +1922,6 @@ function initTopologyCollapse() {
   }
 }
 
-/* Room Invite QR Modal */
-function openInviteQRModal() {
-  const code = (currentStatus && currentStatus.invite_code) || '';
-  if (!code) {
-    toast('当前房间暂未生成邀请口令');
-    return;
-  }
-  const modal = $('inviteQRModal');
-  const container = $('inviteQRContainer');
-  const input = $('inviteQRCodeText');
-  const meta = $('inviteQRMeta');
-  if (!modal || !container) return;
-
-  container.textContent = '';
-  const svg = window.LPQRCode ? window.LPQRCode.renderSVG(code, 204) : null;
-  if (!svg) {
-    toast('口令过长，无法生成二维码，请直接复制口令');
-    return;
-  }
-  container.appendChild(svg);
-  if (input) input.value = code;
-  if (meta) {
-    const room = currentStatus.room_code ? ('#' + currentStatus.room_code) : '';
-    const ip = currentStatus.host_ip || '10.10.0.1';
-    meta.textContent = 'ROOM ' + room + ' · HUB ' + ip;
-  }
-  modal.hidden = false;
-}
-
-function hideInviteQRModal() {
-  const modal = $('inviteQRModal');
-  if (modal) modal.hidden = true;
-}
-
 function saveForm() {
   ['serverUrl', 'groupSecret', 'playerName', 'relayAddr', 'hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
     const el = $(id);
@@ -2159,23 +2124,9 @@ function init() {
     if (e.target === $('closeGuardModal')) hideCloseGuard();
   });
 
-  if ($('showInviteQRBtn')) $('showInviteQRBtn').addEventListener('click', openInviteQRModal);
-  if ($('closeInviteQRBtn')) $('closeInviteQRBtn').addEventListener('click', hideInviteQRModal);
-  if ($('copyInviteQRBtn')) {
-    $('copyInviteQRBtn').addEventListener('click', function () {
-      copyText((currentStatus && currentStatus.invite_code) || '', '房间邀请口令');
-    });
-  }
-  if ($('inviteQRModal')) {
-    $('inviteQRModal').addEventListener('click', function (e) {
-      if (e.target === $('inviteQRModal')) hideInviteQRModal();
-    });
-  }
-
   // Global desktop keyboard shortcuts
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') {
-      if ($('inviteQRModal') && !$('inviteQRModal').hidden) hideInviteQRModal();
       if ($('createRoomModal') && !$('createRoomModal').hidden) setCreateDrawerOpen(false);
       if ($('settingsModal') && !$('settingsModal').hidden) hideSettingsModal();
       if ($('joinPassModal') && !$('joinPassModal').hidden) hideJoinPassModal();

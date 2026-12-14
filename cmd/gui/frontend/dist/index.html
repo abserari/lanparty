@@ -259,7 +259,7 @@
               <span class="metric-sub">游戏直连目标地址</span>
             </div>
             <div class="metric-cell">
-              <span class="metric-label">当前房间 <span class="metric-actions"><button id="copyRoomCode" class="copy-mini" disabled>房号</button><button id="copyInviteCode" class="copy-mini accent" disabled>口令</button><button id="showInviteQRBtn" class="copy-mini accent" type="button" disabled title="生成房间邀请二维码（手机/平板扫码进房）">二维码</button></span></span>
+              <span class="metric-label">当前房间 <span class="metric-actions"><button id="copyRoomCode" class="copy-mini" disabled>房号</button><button id="copyInviteCode" class="copy-mini accent" disabled>口令</button></span></span>
               <span id="statusRoom" class="metric-value">-</span>
               <span id="statusPeerID" class="metric-sub">Peer -</span>
             </div>
@@ -804,29 +804,6 @@
       <div class="modal-actions">
         <button id="rejectTransferOfferBtn" class="btn btn-danger" type="button">拒绝</button>
         <button id="acceptTransferOfferBtn" class="btn btn-primary" type="button">接受并下载</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Room Invite QR Code Modal (for Android tablet/phone quick scan) -->
-  <div id="inviteQRModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="inviteQRTitle">
-    <div class="modal-card modal-qr">
-      <div class="modal-head">
-        <div>
-          <h3 id="inviteQRTitle">房间邀请二维码</h3>
-          <span id="inviteQRMeta" class="panel-kicker">SCAN WITH LANPARTY</span>
-        </div>
-        <button id="closeInviteQRBtn" class="btn btn-sm" type="button">关闭</button>
-      </div>
-      <div class="qr-stage">
-        <div id="inviteQRContainer" class="qr-plate"></div>
-      </div>
-      <div class="field">
-        <label for="inviteQRCodeText">邀请口令（内含节点与房间参数）</label>
-        <input id="inviteQRCodeText" class="mono-input" readonly>
-      </div>
-      <div class="modal-actions">
-        <button id="copyInviteQRBtn" class="btn btn-primary" type="button">复制口令</button>
       </div>
     </div>
   </div>

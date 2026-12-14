@@ -2256,32 +2256,6 @@ input[type="number"]:focus {
   }
 }
 
-/* Invite QR Modal */
-.modal-card.modal-qr {
-  width: min(390px, 100%);
-}
-
-.qr-stage {
-  display: flex;
-  justify-content: center;
-  padding: 8px 0 4px;
-}
-
-.qr-plate {
-  display: inline-flex;
-  padding: 12px;
-  border-radius: 12px;
-  background: #ffffff;
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-sm);
-}
-
-.qr-plate svg {
-  display: block;
-  width: 204px;
-  height: 204px;
-}
-
 /* Native Wails File Drag-and-Drop Zone & Overlay */
 .wails-drop-zone {
   --wails-drop-target: drop;
