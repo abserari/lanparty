@@ -209,6 +209,21 @@
     'registerProcessor("lp-playback-processor", LPPlaybackProcessor);'
   ].join('\n');
 
+  function supportsAudioContextSinkId() {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    return !!(Ctx && Ctx.prototype && typeof Ctx.prototype.setSinkId === 'function');
+  }
+
+  function supportsElementSinkId() {
+    return typeof HTMLMediaElement !== 'undefined' &&
+      HTMLMediaElement.prototype &&
+      typeof HTMLMediaElement.prototype.setSinkId === 'function';
+  }
+
+  function isOutputRoutingSupported() {
+    return supportsAudioContextSinkId() || supportsElementSinkId();
+  }
+
   // --- Low-Latency WebAudio (AudioWorklet + ScriptProcessor fallback) <-> Go Loopback Binary PCM Bridge ---
   const audioBridge = {
     ws: null,
@@ -217,6 +232,9 @@
     source: null,
     captureNode: null,
     playbackNode: null,
+    playbackTarget: null,
+    sinkDest: null,
+    sinkAudio: null,
     silentGain: null,
     usingWorklet: false,
     nextPlayTime: 0,
@@ -224,6 +242,7 @@
     frameSamples: 960,
     pcmAcc: new Float32Array(0),
     activeInputDeviceId: '',
+    activeOutputDeviceId: '',
     activeAEC: true,
     activeDenoise: true,
     activeAGC: true,
@@ -236,12 +255,28 @@
     },
 
     async setOutputDevice(deviceId) {
-      if (!this.ctx || typeof this.ctx.setSinkId !== 'function') return;
-      try {
-        await this.ctx.setSinkId(deviceId || '');
-      } catch (err) {
-        if (app()) app().addLog('voice', '切换音频输出设备失败：' + (err && err.message ? err.message : err));
+      const targetId = deviceId || '';
+      this.activeOutputDeviceId = targetId;
+      if (!this.ctx) return true;
+      if (typeof this.ctx.setSinkId === 'function') {
+        try {
+          await this.ctx.setSinkId(targetId);
+          return true;
+        } catch (err) {
+          if (app()) app().addLog('voice', '切换音频输出设备失败：' + (err && err.message ? err.message : err));
+          return false;
+        }
       }
+      if (this.sinkAudio && typeof this.sinkAudio.setSinkId === 'function') {
+        try {
+          await this.sinkAudio.setSinkId(targetId);
+          return true;
+        } catch (err) {
+          if (app()) app().addLog('voice', '切换音频输出设备失败：' + (err && err.message ? err.message : err));
+          return false;
+        }
+      }
+      return false;
     },
 
     _cleanup() {
@@ -268,8 +303,22 @@
         try { this.source.disconnect(); } catch (_) {}
         this.source = null;
       }
+      if (this.sinkAudio) {
+        try {
+          this.sinkAudio.pause();
+          this.sinkAudio.srcObject = null;
+        } catch (_) {}
+        this.sinkAudio = null;
+      }
+      this.sinkDest = null;
+      this.playbackTarget = null;
       if (this.stream) {
-        this.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (_) {} });
+        this.stream.getTracks().forEach(function (t) {
+          try {
+            t.onended = null;
+            t.stop();
+          } catch (_) {}
+        });
         this.stream = null;
       }
       if (this.ws) {
@@ -300,6 +349,7 @@
       try {
         const info = await backend().VoiceAudioBridgeURL();
         if (gen !== this.startGen) return;
+        if (!info || !info.url) return;
         this.sampleRate = info.sample_rate || 48000;
         this.frameSamples = info.frame_samples || 960;
 
@@ -314,11 +364,36 @@
             return;
           }
         }
-        if (selectedOutputDeviceId && typeof ctx.setSinkId === 'function') {
-          await ctx.setSinkId(selectedOutputDeviceId).catch(function () {});
-          if (gen !== this.startGen) {
-            try { ctx.close(); } catch (_) {}
-            return;
+
+        this.playbackTarget = ctx.destination;
+        this.activeOutputDeviceId = selectedOutputDeviceId || '';
+        if (typeof ctx.setSinkId === 'function') {
+          if (selectedOutputDeviceId) {
+            await ctx.setSinkId(selectedOutputDeviceId).catch(function () {});
+            if (gen !== this.startGen) {
+              try { ctx.close(); } catch (_) {}
+              return;
+            }
+          }
+        } else if (supportsElementSinkId() && typeof ctx.createMediaStreamDestination === 'function') {
+          try {
+            const dest = ctx.createMediaStreamDestination();
+            const audioEl = new Audio();
+            audioEl.autoplay = true;
+            audioEl.srcObject = dest.stream;
+            if (selectedOutputDeviceId) {
+              await audioEl.setSinkId(selectedOutputDeviceId).catch(function () {});
+            }
+            await audioEl.play().catch(function () {});
+            if (gen !== this.startGen) {
+              try { audioEl.pause(); audioEl.srcObject = null; ctx.close(); } catch (_) {}
+              return;
+            }
+            this.sinkDest = dest;
+            this.sinkAudio = audioEl;
+            this.playbackTarget = dest;
+          } catch (_) {
+            this.playbackTarget = ctx.destination;
           }
         }
 
@@ -340,7 +415,7 @@
               outputChannelCount: [1],
               processorOptions: { sourceRate: this.sampleRate }
             });
-            this.playbackNode.connect(ctx.destination);
+            this.playbackNode.connect(this.playbackTarget);
             this.usingWorklet = true;
           } catch (_) {
             this.usingWorklet = false;
@@ -404,7 +479,7 @@
           }
           const src = this.ctx.createBufferSource();
           src.buffer = buf;
-          src.connect(this.ctx.destination);
+          src.connect(this.playbackTarget || this.ctx.destination);
           const now = this.ctx.currentTime;
           if (this.nextPlayTime < now || this.nextPlayTime > now + 0.16) {
             this.nextPlayTime = now + 0.02;
@@ -436,6 +511,21 @@
               return;
             }
             this.stream = stream;
+            const audioTrack = stream.getAudioTracks && stream.getAudioTracks()[0];
+            if (audioTrack) {
+              audioTrack.onended = () => {
+                if (gen !== this.startGen || this.stream !== stream) return;
+                const stillActive = !!(voiceState.connected || voiceState.local_preview_only);
+                if (!stillActive) return;
+                if (selectedInputDeviceId) {
+                  selectedInputDeviceId = '';
+                  try { localStorage.setItem('lp_voice_in_dev', ''); } catch (_) {}
+                }
+                if (app()) app().showToast('检测到当前麦克风断开，已自动切回系统默认麦克风', true);
+                refreshAudioDeviceList({ requestPermission: false }).catch(function () {});
+                this.start(true);
+              };
+            }
             this.source = this.ctx.createMediaStreamSource(this.stream);
             const silent = this.ctx.createGain();
             silent.gain.value = 0;
@@ -1086,36 +1176,258 @@
     nameTd.appendChild(buildPeerVolumeControls(m.peer_id, p));
   }
 
-  async function refreshAudioDeviceList() {
+  function setVoiceDeviceHint(msg, warn) {
+    const el = $('voiceDeviceHint');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.classList.toggle('warn', !!warn);
+  }
+
+  function formatDeviceLabel(d, fallbackPrefix, idx) {
+    if (d && d.deviceId === 'communications') {
+      return d.label || 'Windows 默认通信设备';
+    }
+    return (d && d.label) ? d.label : (fallbackPrefix + ' ' + idx);
+  }
+
+  let deviceRefreshSeq = 0;
+  async function refreshAudioDeviceList(opts) {
+    const seq = ++deviceRefreshSeq;
+    const options = opts || {};
     const inSel = $('voiceInputDevice');
     const outSel = $('voiceOutputDevice');
-    if (!inSel || !outSel || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    if (!inSel || !outSel) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+      setVoiceDeviceHint('当前运行环境不支持音频设备枚举，将使用系统默认设备。', true);
+      return;
+    }
+
+    let micPermDenied = false;
     try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
+      let devices = await navigator.mediaDevices.enumerateDevices();
+      if (seq !== deviceRefreshSeq) return;
+
+      // Chromium/WebView2 hides real hardware labels until getUserMedia has been granted once.
+      const hasAudio = devices.some(function (d) { return d && (d.kind === 'audioinput' || d.kind === 'audiooutput'); });
+      const hasAnyLabel = devices.some(function (d) { return d && (d.kind === 'audioinput' || d.kind === 'audiooutput') && !!d.label; });
+      if (options.requestPermission && hasAudio && !hasAnyLabel && typeof navigator.mediaDevices.getUserMedia === 'function') {
+        try {
+          const probe = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          probe.getTracks().forEach(function (t) { try { t.stop(); } catch (_) {} });
+          devices = await navigator.mediaDevices.enumerateDevices();
+          if (seq !== deviceRefreshSeq) return;
+        } catch (_) {
+          micPermDenied = true;
+        }
+      }
+
+      const inputs = [];
+      const outputs = [];
+      const seenIn = {};
+      const seenOut = {};
+      devices.forEach(function (d) {
+        if (!d || !d.deviceId || d.deviceId === 'default') return;
+        if (d.kind === 'audioinput' && !seenIn[d.deviceId]) {
+          seenIn[d.deviceId] = true;
+          inputs.push(d);
+        } else if (d.kind === 'audiooutput' && !seenOut[d.deviceId]) {
+          seenOut[d.deviceId] = true;
+          outputs.push(d);
+        }
+      });
+
+      const activeAudio = !!(voiceState.connected || voiceState.local_preview_only);
+      let recoveredInput = false;
+      let recoveredOutput = false;
+
+      if (selectedInputDeviceId && !seenIn[selectedInputDeviceId]) {
+        if (options.fromDeviceChange && activeAudio) {
+          selectedInputDeviceId = '';
+          try { localStorage.setItem('lp_voice_in_dev', ''); } catch (_) {}
+          recoveredInput = true;
+        }
+      }
+      if (selectedOutputDeviceId && !seenOut[selectedOutputDeviceId]) {
+        if (options.fromDeviceChange && activeAudio) {
+          selectedOutputDeviceId = '';
+          try { localStorage.setItem('lp_voice_out_dev', ''); } catch (_) {}
+          recoveredOutput = true;
+        }
+      }
+
       inSel.textContent = '';
-      outSel.textContent = '';
       const defIn = document.createElement('option');
       defIn.value = '';
       defIn.textContent = '系统默认麦克风';
       inSel.appendChild(defIn);
+      inputs.forEach(function (d, i) {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = formatDeviceLabel(d, '麦克风', i + 1);
+        if (d.deviceId === selectedInputDeviceId) opt.selected = true;
+        inSel.appendChild(opt);
+      });
+      if (selectedInputDeviceId && !seenIn[selectedInputDeviceId]) {
+        const missingIn = document.createElement('option');
+        missingIn.value = selectedInputDeviceId;
+        missingIn.textContent = '上次使用的麦克风（未连接）';
+        missingIn.selected = true;
+        inSel.appendChild(missingIn);
+      }
+
+      const canRouteOutput = isOutputRoutingSupported();
+      outSel.textContent = '';
       const defOut = document.createElement('option');
       defOut.value = '';
       defOut.textContent = '系统默认输出设备';
       outSel.appendChild(defOut);
-      devices.forEach(function (d) {
+      outputs.forEach(function (d, i) {
         const opt = document.createElement('option');
         opt.value = d.deviceId;
-        if (d.kind === 'audioinput') {
-          opt.textContent = d.label || ('麦克风 ' + inSel.options.length);
-          if (d.deviceId === selectedInputDeviceId) opt.selected = true;
-          inSel.appendChild(opt);
-        } else if (d.kind === 'audiooutput') {
-          opt.textContent = d.label || ('输出设备 ' + outSel.options.length);
-          if (d.deviceId === selectedOutputDeviceId) opt.selected = true;
-          outSel.appendChild(opt);
-        }
+        opt.textContent = formatDeviceLabel(d, '输出设备', i + 1);
+        if (d.deviceId === selectedOutputDeviceId) opt.selected = true;
+        outSel.appendChild(opt);
       });
+      if (selectedOutputDeviceId && !seenOut[selectedOutputDeviceId]) {
+        const missingOut = document.createElement('option');
+        missingOut.value = selectedOutputDeviceId;
+        missingOut.textContent = '上次使用的耳机/音箱（未连接）';
+        missingOut.selected = true;
+        outSel.appendChild(missingOut);
+      }
+      outSel.disabled = !canRouteOutput && outputs.length === 0;
+
+      if (recoveredInput || recoveredOutput) {
+        if (recoveredInput && audioBridge.isRunning()) {
+          audioBridge.start(true).catch(function () {});
+        } else if (recoveredOutput && audioBridge.isRunning()) {
+          audioBridge.setOutputDevice('').catch(function () {});
+        }
+        if (app()) {
+          const what = (recoveredInput && recoveredOutput) ? '麦克风和耳机' : (recoveredInput ? '麦克风' : '输出设备');
+          app().showToast('检测到所选' + what + '已拔出，已自动切回系统默认设备', true);
+        }
+      }
+
+      const hints = [];
+      hints.push('已检测到 ' + inputs.length + ' 个麦克风 · ' + outputs.length + ' 个输出设备');
+      if (micPermDenied) {
+        hints.push('未获得麦克风授权，设备名称可能显示为通用编号');
+      }
+      if (!canRouteOutput) {
+        hints.push('当前系统 WebView 输出跟随系统默认设备（请在系统声音设置中切换）');
+      }
+      setVoiceDeviceHint(hints.join(' · '), micPermDenied || !canRouteOutput);
+    } catch (_) {
+      setVoiceDeviceHint('读取音频设备列表失败，将使用系统默认设备。', true);
+    }
+  }
+
+  async function handleLiveDeviceChange(kind) {
+    const prevIn = selectedInputDeviceId;
+    const prevOut = selectedOutputDeviceId;
+    selectedInputDeviceId = ($('voiceInputDevice') && $('voiceInputDevice').value) || '';
+    selectedOutputDeviceId = ($('voiceOutputDevice') && $('voiceOutputDevice').value) || '';
+    try {
+      localStorage.setItem('lp_voice_in_dev', selectedInputDeviceId);
+      localStorage.setItem('lp_voice_out_dev', selectedOutputDeviceId);
     } catch (_) {}
+
+    const activeAudio = !!(voiceState.connected || voiceState.local_preview_only);
+    if (activeAudio) {
+      if (kind === 'input' && selectedInputDeviceId !== prevIn) {
+        await audioBridge.start();
+      } else if (kind === 'output' && selectedOutputDeviceId !== prevOut) {
+        await audioBridge.setOutputDevice(selectedOutputDeviceId);
+      }
+    }
+
+    if (app()) {
+      const sel = kind === 'input' ? $('voiceInputDevice') : $('voiceOutputDevice');
+      const label = sel && sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '系统默认';
+      app().showToast((kind === 'input' ? '麦克风已切换：' : '输出设备已切换：') + label);
+    }
+  }
+
+  let testChimePlaying = false;
+  async function playOutputTestChime() {
+    if (testChimePlaying) return;
+    const btn = $('testVoiceOutputBtn');
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      if (app()) app().showToast('当前环境不支持播放音频测试', true);
+      return;
+    }
+    const targetOut = ($('voiceOutputDevice') && $('voiceOutputDevice').value) || selectedOutputDeviceId || '';
+    testChimePlaying = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '播放中...';
+    }
+
+    let ctx = null;
+    let audioEl = null;
+    try {
+      ctx = new AudioCtx({ latencyHint: 'interactive' });
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        await ctx.resume().catch(function () {});
+      }
+
+      let destNode = ctx.destination;
+      if (typeof ctx.setSinkId === 'function') {
+        if (targetOut) {
+          await ctx.setSinkId(targetOut);
+        }
+      } else if (targetOut && supportsElementSinkId() && typeof ctx.createMediaStreamDestination === 'function') {
+        const msDest = ctx.createMediaStreamDestination();
+        audioEl = new Audio();
+        audioEl.autoplay = true;
+        audioEl.srcObject = msDest.stream;
+        await audioEl.setSinkId(targetOut);
+        await audioEl.play().catch(function () {});
+        destNode = msDest;
+      }
+
+      const notes = [
+        { freq: 523.25, delay: 0.02, dur: 0.14 },
+        { freq: 659.25, delay: 0.16, dur: 0.14 },
+        { freq: 783.99, delay: 0.30, dur: 0.22 }
+      ];
+      const base = ctx.currentTime;
+      notes.forEach(function (n) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(n.freq, base + n.delay);
+        gain.gain.setValueAtTime(0.0001, base + n.delay);
+        gain.gain.exponentialRampToValueAtTime(0.09, base + n.delay + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, base + n.delay + n.dur);
+        osc.connect(gain);
+        gain.connect(destNode);
+        osc.start(base + n.delay);
+        osc.stop(base + n.delay + n.dur + 0.02);
+      });
+
+      const outSel = $('voiceOutputDevice');
+      const label = outSel && outSel.selectedOptions && outSel.selectedOptions[0] ? outSel.selectedOptions[0].textContent : '系统默认输出';
+      if (app()) app().showToast('正在向「' + label + '」播放耳机测试音');
+
+      await new Promise(function (resolve) { setTimeout(resolve, 680); });
+    } catch (err) {
+      if (app()) app().showToast('耳机测试音播放失败：' + (err && err.message ? err.message : err), true);
+    } finally {
+      if (audioEl) {
+        try { audioEl.pause(); audioEl.srcObject = null; } catch (_) {}
+      }
+      if (ctx) {
+        try { ctx.close(); } catch (_) {}
+      }
+      testChimePlaying = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '试听耳机';
+      }
+    }
   }
 
   async function openVoiceSettingsModal() {
@@ -1143,7 +1455,7 @@
       hostPolicyWrap.hidden = !(st && st.running && st.role === 'host');
     }
 
-    await refreshAudioDeviceList();
+    await refreshAudioDeviceList({ requestPermission: true });
     renderVoiceDock();
     if ($('voiceSettingsModal')) $('voiceSettingsModal').hidden = false;
   }
@@ -1194,6 +1506,12 @@
   async function handleLiveLoopbackToggle() {
     const prevIn = selectedInputDeviceId;
     const prevOut = selectedOutputDeviceId;
+    if ($('voiceInputDevice')) selectedInputDeviceId = $('voiceInputDevice').value || '';
+    if ($('voiceOutputDevice')) selectedOutputDeviceId = $('voiceOutputDevice').value || '';
+    try {
+      localStorage.setItem('lp_voice_in_dev', selectedInputDeviceId);
+      localStorage.setItem('lp_voice_out_dev', selectedOutputDeviceId);
+    } catch (_) {}
     const next = readModalVoiceSettings();
     voiceSettings = next;
     persistVoiceSettings();
@@ -1209,8 +1527,10 @@
     const prevOut = selectedOutputDeviceId;
     selectedInputDeviceId = ($('voiceInputDevice') && $('voiceInputDevice').value) || '';
     selectedOutputDeviceId = ($('voiceOutputDevice') && $('voiceOutputDevice').value) || '';
-    localStorage.setItem('lp_voice_in_dev', selectedInputDeviceId);
-    localStorage.setItem('lp_voice_out_dev', selectedOutputDeviceId);
+    try {
+      localStorage.setItem('lp_voice_in_dev', selectedInputDeviceId);
+      localStorage.setItem('lp_voice_out_dev', selectedOutputDeviceId);
+    } catch (_) {}
 
     const next = readModalVoiceSettings();
     voiceSettings = next;
@@ -1352,7 +1672,27 @@
         if (e.target === $('voiceSettingsModal')) $('voiceSettingsModal').hidden = true;
       });
     }
-    if ($('refreshAudioDevicesBtn')) $('refreshAudioDevicesBtn').addEventListener('click', refreshAudioDeviceList);
+    if ($('refreshAudioDevicesBtn')) {
+      $('refreshAudioDevicesBtn').addEventListener('click', async function () {
+        await refreshAudioDeviceList({ requestPermission: true });
+        if (app()) app().showToast('已刷新麦克风与输出设备列表');
+      });
+    }
+    if ($('testVoiceOutputBtn')) {
+      $('testVoiceOutputBtn').addEventListener('click', function () {
+        playOutputTestChime().catch(function () {});
+      });
+    }
+    if ($('voiceInputDevice')) {
+      $('voiceInputDevice').addEventListener('change', function () {
+        handleLiveDeviceChange('input').catch(function () {});
+      });
+    }
+    if ($('voiceOutputDevice')) {
+      $('voiceOutputDevice').addEventListener('change', function () {
+        handleLiveDeviceChange('output').catch(function () {});
+      });
+    }
     if ($('saveVoiceSettingsBtn')) $('saveVoiceSettingsBtn').addEventListener('click', saveVoiceSettings);
     if ($('voiceVADThreshold')) $('voiceVADThreshold').addEventListener('input', updateVADThresholdUI);
     if ($('voiceLoopbackCheck')) {
@@ -1367,12 +1707,20 @@
     window.addEventListener('pointercancel', handleSliderDragEnd);
     window.addEventListener('touchend', handleSliderDragEnd);
 
-    // Hot-refresh audio devices when headsets/microphones are plugged or unplugged.
+    // Hot-refresh audio devices with 250ms debounce when headsets/microphones are plugged or unplugged.
+    let deviceChangeTimer = null;
+    function onDeviceChange() {
+      if (deviceChangeTimer) clearTimeout(deviceChangeTimer);
+      deviceChangeTimer = setTimeout(function () {
+        deviceChangeTimer = null;
+        refreshAudioDeviceList({ requestPermission: false, fromDeviceChange: true }).catch(function () {});
+      }, 250);
+    }
     if (navigator.mediaDevices) {
       if (typeof navigator.mediaDevices.addEventListener === 'function') {
-        navigator.mediaDevices.addEventListener('devicechange', refreshAudioDeviceList);
+        navigator.mediaDevices.addEventListener('devicechange', onDeviceChange);
       } else {
-        navigator.mediaDevices.ondevicechange = refreshAudioDeviceList;
+        navigator.mediaDevices.ondevicechange = onDeviceChange;
       }
     }
 

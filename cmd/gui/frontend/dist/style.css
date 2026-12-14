@@ -2341,3 +2341,38 @@ input[type="number"]:focus {
   background: rgb(241 245 249 / 78%);
 }
 
+/* Voice Audio Device Switcher Header & Hint */
+.voice-device-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.voice-device-bar-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.voice-device-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.voice-device-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: -4px;
+  line-height: 1.45;
+}
+
+.voice-device-hint.warn {
+  color: var(--warn);
+}
+
+
