@@ -1308,16 +1308,32 @@
       });
     }
     async function toggleMuteAction() {
+      if (!voiceState.connected) {
+        if (app()) app().showToast('当前未加入语音频道');
+        return;
+      }
       if (!backend() || typeof backend().SetVoiceMuted !== 'function') return;
-      const snap = await backend().SetVoiceMuted(!voiceState.muted);
-      applyVoiceSnapshot(snap);
-      if (app()) app().showToast(snap.muted ? '已闭麦' : '已开麦');
+      try {
+        const snap = await backend().SetVoiceMuted(!voiceState.muted);
+        applyVoiceSnapshot(snap);
+        if (app()) app().showToast(snap.muted ? '已闭麦' : '已开麦');
+      } catch (err) {
+        if (app()) app().showToast('切换麦克风失败：' + (err && err.message ? err.message : err), true);
+      }
     }
     async function toggleDeafenAction() {
+      if (!voiceState.connected) {
+        if (app()) app().showToast('当前未加入语音频道');
+        return;
+      }
       if (!backend() || typeof backend().SetVoiceDeafened !== 'function') return;
-      const snap = await backend().SetVoiceDeafened(!voiceState.deafened);
-      applyVoiceSnapshot(snap);
-      if (app()) app().showToast(snap.deafened ? '已闭耳' : '已恢复收听');
+      try {
+        const snap = await backend().SetVoiceDeafened(!voiceState.deafened);
+        applyVoiceSnapshot(snap);
+        if (app()) app().showToast(snap.deafened ? '已闭耳' : '已恢复收听');
+      } catch (err) {
+        if (app()) app().showToast('切换耳机静音失败：' + (err && err.message ? err.message : err), true);
+      }
     }
     window._lpVoiceToggleMute = toggleMuteAction;
     window._lpVoiceToggleDeafen = toggleDeafenAction;

@@ -696,11 +696,6 @@
     }
 
     // Visual drag-and-drop overlay when dragging files from OS into an active room
-    let dragDepth = 0;
-    function setDropOverlayVisible(show) {
-      const ov = $('fileDropOverlay');
-      if (ov) ov.hidden = !show;
-    }
     window.addEventListener('dragenter', function (e) {
       const st = app() ? app().getStatus() : {};
       if (!st || !st.running) return;
@@ -712,13 +707,10 @@
       if (dragDepth > 0) dragDepth--;
       if (dragDepth === 0) setDropOverlayVisible(false);
     });
-    window.addEventListener('drop', function () {
-      dragDepth = 0;
-      setDropOverlayVisible(false);
-    });
-    window.addEventListener('blur', function () {
-      dragDepth = 0;
-      setDropOverlayVisible(false);
+    window.addEventListener('drop', resetDropOverlay);
+    window.addEventListener('blur', resetDropOverlay);
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') resetDropOverlay();
     });
 
     if (window.runtime && typeof window.runtime.EventsOn === 'function') {
@@ -759,6 +751,16 @@
     }
   }
 
+  let dragDepth = 0;
+  function setDropOverlayVisible(show) {
+    const ov = $('fileDropOverlay');
+    if (ov) ov.hidden = !show;
+  }
+  function resetDropOverlay() {
+    dragDepth = 0;
+    setDropOverlayVisible(false);
+  }
+
   function guessCategoryFromPath(name, isDir) {
     const lower = String(name || '').toLowerCase();
     if (lower.indexOf('save') >= 0 || lower.indexOf('world') >= 0 || lower.endsWith('.sav') || lower.endsWith('.wld')) {
@@ -772,8 +774,7 @@
   }
 
   async function handleFileDrop(evt) {
-    const ov = $('fileDropOverlay');
-    if (ov) ov.hidden = true;
+    resetDropOverlay();
     const paths = evt && Array.isArray(evt.paths) ? evt.paths : [];
     if (!paths.length) return;
 
@@ -801,6 +802,7 @@
 
     if ($('shelfLocalPath')) $('shelfLocalPath').value = info.path || firstPath;
     if ($('shelfCategory')) $('shelfCategory').value = guessCategoryFromPath(info.name, info.is_dir);
+    if ($('shelfNote')) $('shelfNote').value = '';
     if ($('publishShelfModal')) $('publishShelfModal').hidden = false;
     if (app()) {
       app().showToast('已载入拖入' + (info.is_dir ? '文件夹' : '文件') + '：' + info.name + '，点击「扫描并上架」即可发布');

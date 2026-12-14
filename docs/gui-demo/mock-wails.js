@@ -366,10 +366,10 @@
   };
   window.__simulateCloseGuard = function () {
     emit('app:confirm-close', {
-      room_running: curStatus.running,
+      in_room: curStatus.running,
       room_code: curStatus.room_code || '8848',
       role: curStatus.role || 'host',
-      voice_connected: voiceSnap.connected,
+      in_voice: voiceSnap.connected,
       voice_channel: voiceSnap.channel_title || '房间 #8848 语音',
       active_transfers: transfers.filter((t) => t.state === 'transferring').length,
     });

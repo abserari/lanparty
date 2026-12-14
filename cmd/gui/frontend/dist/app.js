@@ -1837,7 +1837,7 @@ function showCloseGuard(evt) {
   if (minBtn) minBtn.disabled = false;
   if (cancelBtn) cancelBtn.disabled = false;
 
-  const inRoom = !!(evt && (evt.in_room || evt.room_code));
+  const inRoom = !!(evt && (typeof evt.in_room === 'boolean' ? evt.in_room : evt.room_code));
   const inVoice = !!(evt && evt.in_voice);
   const activeTransfers = (evt && Number(evt.active_transfers)) || 0;
   const parts = [];
@@ -2138,6 +2138,10 @@ function init() {
 
     const mod = e.ctrlKey || e.metaKey;
     if (!mod || e.altKey) return;
+    const tgt = e.target;
+    if (tgt && (tgt.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/i.test(tgt.tagName || ''))) {
+      return;
+    }
     const k = (e.key || '').toLowerCase();
 
     if (k === 'm') {

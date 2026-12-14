@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app-shell wails-drop-zone">
     <aside class="sidebar">
       <div>
         <div class="brand">
@@ -246,7 +246,7 @@
         </div>
 
         <!-- STAGE B: ACTIVE ROOM WORKBENCH (visible only after entering a room) -->
-        <div id="roomStage" class="stage-stack wails-drop-zone" hidden>
+        <div id="roomStage" class="stage-stack" hidden>
           <div class="telemetry-strip">
             <div class="metric-cell">
               <span class="metric-label">本机虚拟 IP <button id="copyLocalIP" class="copy-mini" disabled>复制</button></span>
@@ -282,7 +282,7 @@
                 <button id="toggleTopoBtn" class="copy-mini" type="button" title="收起或展开网络拓扑图">收起</button>
               </div>
               <div id="topoBody" class="topo-stage">
-                <svg id="topologySvg" class="topo-svg" viewBox="0 0 320 210" role="img" aria-label="星型网络拓扑图"></svg>
+                <svg id="topologySvg" class="topo-svg" viewBox="0 0 320 232" role="img" aria-label="星型网络拓扑图"></svg>
                 <div class="topo-legend">
                   <span class="legend-item"><span class="legend-line lan"></span>LAN</span>
                   <span class="legend-item"><span class="legend-line v6"></span>IPv6</span>
