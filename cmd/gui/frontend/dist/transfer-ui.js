@@ -20,12 +20,13 @@
   let pendingModalQueue = []; // FIFO array of { key, type: 'offer' | 'pull', data }
   let activeModalPayload = null;
   let activeTab = 'shelf';
+  let completedTransferIDs = {};
 
-  const categoryLabels = {
-    game: '🎮 游戏本体',
-    modpack: '🧩 Mod 整合包',
-    save: '💾 联机存档',
-    other: '📄 文件资源'
+  const categoryMeta = {
+    game: { icon: 'gamepad', label: '游戏本体' },
+    modpack: { icon: 'layers', label: 'Mod 整合包' },
+    save: { icon: 'save', label: '联机存档' },
+    other: { icon: 'file', label: '文件资源' }
   };
 
   function fmtBytes(n) {
@@ -109,7 +110,7 @@
     if (pubBtn) {
       const blocked = !isHost && shelfState && shelfState.host_only;
       pubBtn.disabled = blocked;
-      pubBtn.title = blocked ? '房主已开启「仅房主上架」' : '将本地文件或游戏目录上架到共享架';
+      pubBtn.title = blocked ? '房主已开启「仅房主上架」' : '将本地文件或游戏目录上架到共享架（也支持直接拖入窗口）';
     }
 
     if (!listEl) return;
@@ -118,7 +119,7 @@
       const empty = document.createElement('div');
       empty.className = 'muted';
       empty.style.fontSize = '12px';
-      empty.textContent = '共享架暂无内容。房主或成员可将游戏本体、Mod 整合包、联机存档上架，全房成员按需直连下载或增量同步，零公网存储。';
+      empty.textContent = '共享架暂无内容。直接把游戏本体、Mod 整合包或联机存档拖入此窗口，或点击右上角「+ 上架游戏 / 文件」，全房成员即可按需直连下载或增量同步。';
       listEl.appendChild(empty);
       return;
     }
@@ -133,7 +134,12 @@
       titleWrap.className = 'shelf-title-wrap';
       const cat = document.createElement('span');
       cat.className = 'shelf-cat-pill';
-      cat.textContent = categoryLabels[item.category] || '📦 共享资源';
+      const cm = categoryMeta[item.category] || { icon: 'box', label: '共享资源' };
+      if (window.LPIcons) cat.appendChild(window.LPIcons.create(cm.icon, 11));
+      const catTxt = document.createElement('span');
+      catTxt.textContent = cm.label;
+      cat.appendChild(catTxt);
+
       const name = document.createElement('strong');
       name.textContent = item.name;
       titleWrap.appendChild(cat);
@@ -141,7 +147,12 @@
 
       const ownerTag = document.createElement('span');
       ownerTag.className = 'muted shelf-owner';
-      ownerTag.textContent = (item.owner_online ? '🟢 ' : '🟡 ') + (item.owner_name || '成员');
+      const ownerDot = document.createElement('span');
+      ownerDot.className = 'dot ' + (item.owner_online ? 'online' : 'reconnecting');
+      ownerTag.appendChild(ownerDot);
+      const ownerName = document.createElement('span');
+      ownerName.textContent = item.owner_name || '成员';
+      ownerTag.appendChild(ownerName);
       head.appendChild(titleWrap);
       head.appendChild(ownerTag);
       card.appendChild(head);
@@ -380,9 +391,21 @@
   function makeDirectSendButton(m, isDir, label, tip) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'copy-mini accent';
-    btn.textContent = label;
+    btn.className = 'copy-mini accent member-icon-btn';
+    const iconName = isDir ? 'folder' : 'file';
+    function renderIcon(busy) {
+      btn.textContent = '';
+      if (busy) {
+        btn.textContent = '…';
+      } else if (window.LPIcons) {
+        btn.appendChild(window.LPIcons.create(iconName, 12));
+      } else {
+        btn.textContent = label;
+      }
+    }
+    renderIcon(false);
     btn.title = tip;
+    btn.setAttribute('aria-label', tip);
     btn.addEventListener('click', async function () {
       if (!backend() || typeof backend().PickFileOrDir !== 'function') return;
       if (btn.disabled) return;
@@ -390,7 +413,7 @@
         const p = await backend().PickFileOrDir(isDir);
         if (!p) return;
         btn.disabled = true;
-        btn.textContent = '扫描中...';
+        renderIcon(true);
         await backend().SendFileToPeer(String(m.peer_id), p);
         switchTab('transfers');
         if (app()) app().showToast('已向 ' + m.player_name + ' 发送' + (isDir ? '文件夹' : '文件') + '请求，等待对方确认');
@@ -398,25 +421,25 @@
         if (app()) app().showToast('发送失败：' + (err && err.message ? err.message : err), true);
       } finally {
         btn.disabled = false;
-        btn.textContent = label;
+        renderIcon(false);
       }
     });
     return btn;
   }
 
-  // Tightly integrated Member Row "发文件" + "发文件夹" buttons (with scan loading guard)
+  // Tightly integrated Member Row compact icon buttons (File + Folder, zero horizontal overflow)
   function appendSendButton(wrap, m) {
     wrap.appendChild(makeDirectSendButton(
       m,
       false,
-      '发文件',
-      '向 ' + m.player_name + ' 点对点发送单个文件（大文件自动按需临时直连）'
+      '文件',
+      '发送单个文件给 ' + m.player_name + '（大文件自动按需临时直连）'
     ));
     wrap.appendChild(makeDirectSendButton(
       m,
       true,
-      '发文件夹',
-      '向 ' + m.player_name + ' 点对点发送游戏目录/Mod 文件夹（支持断点续传与增量跳过）'
+      '目录',
+      '发送游戏目录 / Mod 文件夹给 ' + m.player_name + '（支持断点续传与增量跳过）'
     ));
   }
 
@@ -672,6 +695,32 @@
       });
     }
 
+    // Visual drag-and-drop overlay when dragging files from OS into an active room
+    let dragDepth = 0;
+    function setDropOverlayVisible(show) {
+      const ov = $('fileDropOverlay');
+      if (ov) ov.hidden = !show;
+    }
+    window.addEventListener('dragenter', function (e) {
+      const st = app() ? app().getStatus() : {};
+      if (!st || !st.running) return;
+      if (e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).indexOf('Files') < 0) return;
+      dragDepth++;
+      setDropOverlayVisible(true);
+    });
+    window.addEventListener('dragleave', function () {
+      if (dragDepth > 0) dragDepth--;
+      if (dragDepth === 0) setDropOverlayVisible(false);
+    });
+    window.addEventListener('drop', function () {
+      dragDepth = 0;
+      setDropOverlayVisible(false);
+    });
+    window.addEventListener('blur', function () {
+      dragDepth = 0;
+      setDropOverlayVisible(false);
+    });
+
     if (window.runtime && typeof window.runtime.EventsOn === 'function') {
       window.runtime.EventsOn('shelf:sync', function (st) {
         shelfState = st || { host_only: false, items: [] };
@@ -679,15 +728,27 @@
       });
       window.runtime.EventsOn('transfer:list', function (list) {
         activeTransfers = Array.isArray(list) ? list : [];
+        let newlyCompleted = false;
+        activeTransfers.forEach(function (tr) {
+          if (tr && tr.transfer_id && tr.state === 'completed' && tr.direction === 'receive') {
+            if (!completedTransferIDs[tr.transfer_id]) {
+              completedTransferIDs[tr.transfer_id] = true;
+              newlyCompleted = true;
+            }
+          }
+        });
+        if (newlyCompleted && window.LPSound) window.LPSound.transferDone();
         renderTransfers();
       });
       window.runtime.EventsOn('transfer:offer', function (offer) {
         if (offer && offer.transfer_id) {
+          if (window.LPSound) window.LPSound.offerReceived();
           enqueueModal({ key: 'offer:' + offer.transfer_id, type: 'offer', data: offer });
         }
       });
       window.runtime.EventsOn('shelf:pull-request', function (req) {
         if (req && req.pull_id) {
+          if (window.LPSound) window.LPSound.offerReceived();
           enqueueModal({ key: 'pull:' + req.pull_id, type: 'pull', data: req });
         }
       });
@@ -695,6 +756,54 @@
         activeShortcuts = Array.isArray(list) ? list : [];
         if (app()) app().rerenderTopology();
       });
+    }
+  }
+
+  function guessCategoryFromPath(name, isDir) {
+    const lower = String(name || '').toLowerCase();
+    if (lower.indexOf('save') >= 0 || lower.indexOf('world') >= 0 || lower.endsWith('.sav') || lower.endsWith('.wld')) {
+      return 'save';
+    }
+    if (lower.indexOf('mod') >= 0 || lower.endsWith('.jar') || lower.endsWith('.mrpack') || lower.endsWith('.pak')) {
+      return 'modpack';
+    }
+    if (isDir) return 'game';
+    return 'other';
+  }
+
+  async function handleFileDrop(evt) {
+    const ov = $('fileDropOverlay');
+    if (ov) ov.hidden = true;
+    const paths = evt && Array.isArray(evt.paths) ? evt.paths : [];
+    if (!paths.length) return;
+
+    const st = app() ? app().getStatus() : {};
+    if (!st || !st.running) {
+      if (app()) app().showToast('请先进入游戏房间后再拖入文件上架', true);
+      return;
+    }
+    const isHost = st.role === 'host';
+    if (!isHost && shelfState && shelfState.host_only) {
+      if (app()) app().showToast('房主已开启「仅房主上架」，暂不可上架共享架', true);
+      return;
+    }
+
+    const firstPath = paths[0];
+    let info = { path: firstPath, name: firstPath.split(/[\\/]/).pop() || firstPath, is_dir: false };
+    if (backend() && typeof backend().InspectDropPath === 'function') {
+      try {
+        info = await backend().InspectDropPath(firstPath);
+      } catch (err) {
+        if (app()) app().showToast('读取拖入路径失败：' + (err && err.message ? err.message : err), true);
+        return;
+      }
+    }
+
+    if ($('shelfLocalPath')) $('shelfLocalPath').value = info.path || firstPath;
+    if ($('shelfCategory')) $('shelfCategory').value = guessCategoryFromPath(info.name, info.is_dir);
+    if ($('publishShelfModal')) $('publishShelfModal').hidden = false;
+    if (app()) {
+      app().showToast('已载入拖入' + (info.is_dir ? '文件夹' : '文件') + '：' + info.name + '，点击「扫描并上架」即可发布');
     }
   }
 
@@ -707,6 +816,9 @@
       const st = app().getStatus();
       if (st && st.running) {
         window.LPTransferUI.onRoomStatusChange(st);
+        if (typeof app().rerenderMembers === 'function') {
+          app().rerenderMembers();
+        }
       }
     }
   }
@@ -715,12 +827,14 @@
     init: safeInit,
     appendSendButton: appendSendButton,
     decorateTopology: decorateTopology,
+    handleFileDrop: handleFileDrop,
     onRoomStatusChange: function (st) {
       if (!st || !st.running) {
         resetModalsOnRoomExit();
         shelfState = { host_only: false, items: [] };
         activeTransfers = [];
         activeShortcuts = [];
+        completedTransferIDs = {};
         renderShelf();
         renderTransfers();
         return;
@@ -731,7 +845,13 @@
         backend().ListShelf().then(function (s) { shelfState = s; renderShelf(); }).catch(function () {});
       }
       if (backend() && typeof backend().ActiveTransfers === 'function') {
-        backend().ActiveTransfers().then(function (list) { activeTransfers = list || []; renderTransfers(); }).catch(function () {});
+        backend().ActiveTransfers().then(function (list) {
+          activeTransfers = list || [];
+          activeTransfers.forEach(function (tr) {
+            if (tr && tr.transfer_id && tr.state === 'completed') completedTransferIDs[tr.transfer_id] = true;
+          });
+          renderTransfers();
+        }).catch(function () {});
       }
     }
   };

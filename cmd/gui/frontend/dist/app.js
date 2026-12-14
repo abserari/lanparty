@@ -384,6 +384,7 @@ function renderTopology(members) {
   currentMembers = members || [];
   const svg = $('topologySvg');
   if (!svg) return;
+  svg.setAttribute('viewBox', '0 0 320 232');
   while (svg.firstChild) svg.removeChild(svg.firstChild);
 
   const style = getComputedStyle(document.documentElement);
@@ -396,7 +397,7 @@ function renderTopology(members) {
   const cAccent = style.getPropertyValue('--accent').trim() || '#38bdf8';
 
   const cx = 160;
-  const cy = 104;
+  const cy = 120;
 
   if (!currentMembers.length) {
     svg.appendChild(svgEl('circle', { cx: cx, cy: cy, r: 58, fill: 'none', stroke: cBorder, 'stroke-dasharray': '3 4', 'stroke-width': 1.2 }));
@@ -404,7 +405,7 @@ function renderTopology(members) {
     const t1 = svgEl('text', { x: cx, y: cy + 4, 'text-anchor': 'middle', fill: cMuted, 'font-size': 11, 'font-family': 'var(--font-mono)' });
     t1.textContent = 'HUB';
     svg.appendChild(t1);
-    const t2 = svgEl('text', { x: cx, y: cy + 82, 'text-anchor': 'middle', fill: cMuted, 'font-size': 12 });
+    const t2 = svgEl('text', { x: cx, y: cy + 84, 'text-anchor': 'middle', fill: cMuted, 'font-size': 12 });
     t2.textContent = '等待成员加入...';
     svg.appendChild(t2);
     return;
@@ -413,14 +414,15 @@ function renderTopology(members) {
   let host = currentMembers.find(function (m) { return m.role === 'host'; }) || currentMembers[0];
   const guests = currentMembers.filter(function (m) { return m !== host; });
 
-  const radius = guests.length <= 2 ? 96 : 82;
+  const rx = guests.length <= 2 ? 98 : 96;
+  const ry = guests.length <= 2 ? 72 : 72;
   const startAngle = guests.length === 2 ? Math.PI : (-Math.PI / 2);
   const nodes = guests.map(function (g, i) {
     const angle = startAngle + (2 * Math.PI * i) / Math.max(guests.length, 1);
     return {
       member: g,
-      x: cx + Math.cos(angle) * radius,
-      y: cy + Math.sin(angle) * (radius * 0.82)
+      x: cx + Math.cos(angle) * rx,
+      y: cy + Math.sin(angle) * ry
     };
   });
 
@@ -445,15 +447,15 @@ function renderTopology(members) {
     svg.appendChild(svgEl('line', lineAttrs));
 
     if (rttLabel) {
-      const mx = (cx + n.x) / 2;
-      const my = (cy + n.y) / 2;
+      const mx = cx + (n.x - cx) * 0.52;
+      const my = cy + (n.y - cy) * 0.52;
       svg.appendChild(svgEl('rect', {
-        x: mx - 22, y: my - 9, width: 44, height: 16, rx: 4,
+        x: mx - 21, y: my - 7.5, width: 42, height: 15, rx: 4,
         fill: cSurface, stroke: cBorder, 'stroke-width': 0.8
       }));
       const lbl = svgEl('text', {
-        x: mx, y: my + 2.5, 'text-anchor': 'middle',
-        fill: stroke, 'font-size': 10, 'font-family': 'var(--font-mono)', 'font-weight': 600
+        x: mx, y: my + 3, 'text-anchor': 'middle',
+        fill: stroke, 'font-size': 9.5, 'font-family': 'var(--font-mono)', 'font-weight': 600
       });
       lbl.textContent = rttLabel;
       svg.appendChild(lbl);
@@ -461,7 +463,7 @@ function renderTopology(members) {
   });
 
   svg.appendChild(svgEl('circle', {
-    cx: cx, cy: cy, r: 24,
+    cx: cx, cy: cy, r: 22,
     fill: cSurface,
     stroke: host.online ? cAccent : cWarn,
     'stroke-width': 2
@@ -474,15 +476,15 @@ function renderTopology(members) {
   svg.appendChild(hubIp);
 
   const hubName = svgEl('text', {
-    x: cx, y: cy + 11, 'text-anchor': 'middle',
-    fill: cMuted, 'font-size': 9.5
+    x: cx, y: cy + 10, 'text-anchor': 'middle',
+    fill: cMuted, 'font-size': 9
   });
   hubName.textContent = (host.player_name || 'Host').slice(0, 8);
   svg.appendChild(hubName);
 
   if (host.network_label) {
     const hubNat = svgEl('text', {
-      x: cx, y: cy + 35, 'text-anchor': 'middle',
+      x: cx, y: cy + 33, 'text-anchor': 'middle',
       fill: cMuted, 'font-size': 8.5, 'font-family': 'var(--font-mono)'
     });
     hubNat.textContent = host.network_label;
@@ -492,42 +494,48 @@ function renderTopology(members) {
   nodes.forEach(function (n) {
     const m = n.member;
     const dotColor = m.online ? (m.is_self ? cAccent : cOk) : cWarn;
+    const isTopHalf = n.y < cy - 24;
     const g = svgEl('g', {});
     const tip = svgEl('title', {});
     tip.textContent = (m.player_name || 'Player') + ' (' + m.virtual_ip + ')' + (m.network_label ? (' · ' + m.network_label) : '');
     g.appendChild(tip);
 
     g.appendChild(svgEl('circle', {
-      cx: n.x, cy: n.y, r: 17,
+      cx: n.x, cy: n.y, r: 16,
       fill: cSurface,
       stroke: m.is_self ? cAccent : cBorder,
       'stroke-width': m.is_self ? 2 : 1.4
     }));
     g.appendChild(svgEl('circle', {
-      cx: n.x + 12, cy: n.y - 12, r: 3.5,
+      cx: n.x + 11.5, cy: n.y - 11.5, r: 3.3,
       fill: dotColor
     }));
     const octet = (m.virtual_ip || '').split('.').pop() || '?';
     const ipTxt = svgEl('text', {
       x: n.x, y: n.y + 3.5, 'text-anchor': 'middle',
-      fill: cText, 'font-size': 10.5, 'font-family': 'var(--font-mono)', 'font-weight': 600
+      fill: cText, 'font-size': 10, 'font-family': 'var(--font-mono)', 'font-weight': 600
     });
     ipTxt.textContent = '.' + octet;
     g.appendChild(ipTxt);
 
+    const rawName = (m.player_name || 'Player');
+    const dispName = (rawName.length > 11 ? (rawName.slice(0, 10) + '…') : rawName) + (m.is_self ? ' (我)' : '');
+    const nameY = isTopHalf ? (n.y - 23) : (n.y + 27);
+    const natY = isTopHalf ? (n.y - 34) : (n.y + 38);
+
     const nameTxt = svgEl('text', {
-      x: n.x, y: n.y + 29, 'text-anchor': 'middle',
+      x: n.x, y: nameY, 'text-anchor': 'middle',
       fill: m.is_self ? cText : cMuted,
-      'font-size': 10.5,
+      'font-size': 10,
       'font-weight': m.is_self ? 600 : 400
     });
-    nameTxt.textContent = (m.player_name || 'Player').slice(0, 10) + (m.is_self ? ' (我)' : '');
+    nameTxt.textContent = dispName;
     g.appendChild(nameTxt);
 
     if (m.network_label) {
       const natTxt = svgEl('text', {
-        x: n.x, y: n.y + 40, 'text-anchor': 'middle',
-        fill: cMuted, 'font-size': 8.5, 'font-family': 'var(--font-mono)'
+        x: n.x, y: natY, 'text-anchor': 'middle',
+        fill: cMuted, 'font-size': 8.2, 'font-family': 'var(--font-mono)'
       });
       natTxt.textContent = m.network_label;
       g.appendChild(natTxt);
@@ -545,6 +553,13 @@ function formatRate(bps) {
   if (bps < 1024) return Math.round(bps) + ' B/s';
   if (bps < 1024 * 1024) return (bps / 1024).toFixed(1) + ' KB/s';
   return (bps / (1024 * 1024)).toFixed(2) + ' MB/s';
+}
+
+function formatCompactRate(bps) {
+  if (!bps || bps < 10) return '0';
+  if (bps < 1024) return Math.round(bps) + 'B';
+  if (bps < 1024 * 1024) return (bps / 1024).toFixed(0) + 'K';
+  return (bps / (1024 * 1024)).toFixed(1) + 'M';
 }
 
 function formatBytes(bytes) {
@@ -630,78 +645,113 @@ function renderMembers(members) {
   if (!currentMembers.length) {
     const empty = document.createElement('tr');
     const td = cell(empty, '正在同步房间成员、网络类型与实时链路...', 'muted');
-    td.colSpan = 7;
+    td.colSpan = 5;
     tbody.appendChild(empty);
     return;
   }
 
   currentMembers.forEach(function (m) {
     const row = document.createElement('tr');
+    if (m.peer_id) row.setAttribute('data-peer-id', String(m.peer_id));
 
+    // Col 1: Online dot + Player name + Role chip (+ Voice speaking/volume decoration)
     const nameTd = document.createElement('td');
-    nameTd.appendChild(document.createTextNode(m.player_name + (m.is_self ? '（本机）' : '')));
+    const idWrap = document.createElement('div');
+    idWrap.className = 'member-id-wrap';
+
+    const dot = document.createElement('span');
+    dot.className = 'dot ' + (m.online ? 'online' : 'reconnecting');
+    dot.title = m.online ? '在线' : '重连中';
+    idWrap.appendChild(dot);
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'member-name-text';
+    nameSpan.textContent = m.player_name + (m.is_self ? ' (我)' : '');
+    nameSpan.title = m.player_name + (m.online ? ' · 在线' : ' · 重连中');
+    idWrap.appendChild(nameSpan);
+
     const roleChip = document.createElement('span');
     roleChip.className = 'role-chip' + (m.role === 'host' ? ' hub' : '');
     roleChip.textContent = m.role === 'host' ? 'HUB' : 'SPK';
-    nameTd.appendChild(roleChip);
+    idWrap.appendChild(roleChip);
+
+    nameTd.appendChild(idWrap);
     row.appendChild(nameTd);
 
-    cell(row, m.virtual_ip, 'mono');
+    // Col 2: Virtual IP
+    cell(row, m.virtual_ip, 'mono member-ip-cell');
 
-    const natTd = document.createElement('td');
-    const natTag = document.createElement('span');
-    natTag.className = 'nat-tag ' + (m.network_tier || 'muted');
-    natTag.textContent = m.network_label || '待探测';
-    natTd.appendChild(natTag);
-    row.appendChild(natTd);
+    // Col 3: Stacked Transport Path + NAT Type pill (punch strategy in tooltip to prevent column blow-out)
+    const netTd = document.createElement('td');
+    const netStack = document.createElement('div');
+    netStack.className = 'member-net-stack';
 
-    const statusTd = document.createElement('td');
-    const dot = document.createElement('span');
-    dot.className = 'dot ' + (m.online ? 'online' : 'reconnecting');
-    statusTd.appendChild(dot);
-    statusTd.appendChild(document.createTextNode(' ' + (m.online ? '在线' : '重连中')));
-    row.appendChild(statusTd);
-
-    const pathTd = document.createElement('td');
     const tag = document.createElement('span');
     tag.className = 'path-tag ' + (m.path_tier || 'relay');
-    tag.textContent = (m.path_kind || '-') + (m.punch_strategy ? (' · ' + m.punch_strategy) : '');
+    tag.textContent = m.path_kind || '-';
     const pathTipParts = [];
+    if (m.punch_strategy) pathTipParts.push('打洞策略 ' + m.punch_strategy);
     if (m.path_addr) pathTipParts.push(m.path_addr);
     if (typeof m.direct_pct === 'number' && m.direct_pct >= 0) pathTipParts.push('直连包占比 ' + m.direct_pct + '%');
     if (pathTipParts.length) tag.title = pathTipParts.join(' · ');
-    pathTd.appendChild(tag);
-    row.appendChild(pathTd);
+    netStack.appendChild(tag);
 
+    const natSub = document.createElement('div');
+    natSub.className = 'member-net-sub';
+    const natTag = document.createElement('span');
+    natTag.className = 'nat-mini ' + (m.network_tier || 'muted');
+    natTag.textContent = m.network_label || '待探测';
+    if (m.punch_strategy) natTag.title = '打洞策略：' + m.punch_strategy;
+    natSub.appendChild(natTag);
+    netStack.appendChild(natSub);
+
+    netTd.appendChild(netStack);
+    row.appendChild(netTd);
+
+    // Col 4: RTT / Jitter + compact live throughput sub-line
+    const rttTd = document.createElement('td');
     if (m.has_rtt) {
-      const rttCls = m.rtt_ms < 20 ? 'mono rtt-good' : (m.rtt_ms < 60 ? 'mono rtt-mid' : 'mono rtt-slow');
-      const rttStr = m.rtt_ms.toFixed(1) + ' ms' + (m.has_jitter ? (' ±' + m.jitter_ms.toFixed(1)) : '');
-      cell(row, rttStr, rttCls);
+      const rttSpan = document.createElement('span');
+      rttSpan.className = m.rtt_ms < 20 ? 'mono rtt-good' : (m.rtt_ms < 60 ? 'mono rtt-mid' : 'mono rtt-slow');
+      rttSpan.textContent = m.rtt_ms.toFixed(1) + 'ms' + (m.has_jitter ? (' ±' + m.jitter_ms.toFixed(1)) : '');
+      rttTd.appendChild(rttSpan);
     } else {
-      cell(row, '-', 'mono muted');
+      const dash = document.createElement('span');
+      dash.className = 'mono muted';
+      dash.textContent = '-';
+      rttTd.appendChild(dash);
     }
-
-    const trafficTd = document.createElement('td');
-    const wrap = document.createElement('span');
-    wrap.className = 'traffic-cell';
     if (!m.is_self && ((m.tx_bytes || 0) > 0 || (m.rx_bytes || 0) > 0)) {
       const rateSpan = document.createElement('span');
-      rateSpan.className = 'traffic-rate';
-      rateSpan.textContent = '↑' + formatRate(m.tx_bps || 0) + ' ↓' + formatRate(m.rx_bps || 0);
-      rateSpan.title = '累计发送 ' + formatBytes(m.tx_bytes || 0) + ' · 累计接收 ' + formatBytes(m.rx_bytes || 0) +
-        (m.direct_pct >= 0 ? (' · 直连占比 ' + m.direct_pct + '%') : '');
-      wrap.appendChild(rateSpan);
-    } else if (m.is_self) {
+      rateSpan.className = 'member-rate-sub';
+      rateSpan.textContent = '↑' + formatCompactRate(m.tx_bps || 0) + ' ↓' + formatCompactRate(m.rx_bps || 0);
+      rateSpan.title = '当前 ↑' + formatRate(m.tx_bps || 0) + ' ↓' + formatRate(m.rx_bps || 0) +
+        ' · 累计发 ' + formatBytes(m.tx_bytes || 0) + ' / 收 ' + formatBytes(m.rx_bytes || 0) +
+        (m.direct_pct >= 0 ? (' · 直连 ' + m.direct_pct + '%') : '');
+      rttTd.appendChild(rateSpan);
+    }
+    row.appendChild(rttTd);
+
+    // Col 5: Compact Icon Actions (Ping + Send File + Send Folder)
+    const actionTd = document.createElement('td');
+    const wrap = document.createElement('div');
+    wrap.className = 'member-action-group';
+    if (m.is_self) {
       const selfSpan = document.createElement('span');
       selfSpan.className = 'mono muted';
-      selfSpan.textContent = '-';
+      selfSpan.textContent = '本机';
       wrap.appendChild(selfSpan);
-    }
-    if (!m.is_self && m.online && m.virtual_ip) {
+    } else if (m.online && m.virtual_ip) {
       const pingBtn = document.createElement('button');
       pingBtn.type = 'button';
-      pingBtn.className = 'copy-mini';
-      pingBtn.textContent = '测速';
+      pingBtn.className = 'copy-mini member-icon-btn';
+      pingBtn.title = '对 ' + m.player_name + ' (' + m.virtual_ip + ') 发起加密隧道测速';
+      pingBtn.setAttribute('aria-label', '测速');
+      if (window.LPIcons) {
+        pingBtn.appendChild(window.LPIcons.create('activity', 12));
+      } else {
+        pingBtn.textContent = '测';
+      }
       pingBtn.addEventListener('click', function () {
         pingVirtualTarget(m.virtual_ip, m.player_name);
       });
@@ -710,9 +760,15 @@ function renderMembers(members) {
       if (window.LPTransferUI && typeof window.LPTransferUI.appendSendButton === 'function') {
         window.LPTransferUI.appendSendButton(wrap, m);
       }
+    } else {
+      const offSpan = document.createElement('span');
+      offSpan.className = 'muted';
+      offSpan.style.fontSize = '11px';
+      offSpan.textContent = '离线';
+      wrap.appendChild(offSpan);
     }
-    trafficTd.appendChild(wrap);
-    row.appendChild(trafficTd);
+    actionTd.appendChild(wrap);
+    row.appendChild(actionTd);
 
     if (window.LPVoiceUI && typeof window.LPVoiceUI.decorateMemberRow === 'function') {
       window.LPVoiceUI.decorateMemberRow(row, nameTd, m);
@@ -1501,6 +1557,7 @@ function updateStatus(status) {
   $('copyLocalIP').disabled = !running || !status.assigned_ip;
   $('copyRoomCode').disabled = !running || !status.room_code;
   $('copyInviteCode').disabled = !running || !status.invite_code;
+  if ($('showInviteQRBtn')) $('showInviteQRBtn').disabled = !running || !status.invite_code;
   $('copyHostIP').disabled = !running;
   $('pingHostBtn').disabled = !running || status.role === 'host';
   $('startHost').disabled = running;
@@ -1768,9 +1825,10 @@ function saveCurrentAsProfile() {
   toast('已保存节点预设：' + name, true);
 }
 
-/* Close guard modal */
+/* Close guard modal (covers active game room, active voice channel, and ongoing transfers) */
 function showCloseGuard(evt) {
   const modal = $('closeGuardModal');
+  const title = $('closeGuardTitle');
   const desc = $('closeGuardDesc');
   if (!modal) return;
   const quitBtn = $('closeGuardQuit');
@@ -1779,16 +1837,123 @@ function showCloseGuard(evt) {
   if (quitBtn) { quitBtn.disabled = false; quitBtn.textContent = '断开并退出'; }
   if (minBtn) minBtn.disabled = false;
   if (cancelBtn) cancelBtn.disabled = false;
-  const room = evt && evt.room_code ? ('#' + evt.room_code) : '当前房间';
-  const roleLabel = evt && evt.role === 'host' ? '房主 HUB（退出会导致房内全员断开）' : '玩家 SPOKE';
+
+  const inRoom = !!(evt && (evt.in_room || evt.room_code));
+  const inVoice = !!(evt && evt.in_voice);
+  const activeTransfers = (evt && Number(evt.active_transfers)) || 0;
+  const parts = [];
+  if (inRoom) {
+    const room = evt.room_code ? ('#' + evt.room_code) : '当前房间';
+    const roleLabel = evt.role === 'host' ? '房主 HUB（退出会导致全房断连）' : '成员';
+    parts.push('游戏房间 ' + room + '（' + roleLabel + '）');
+  }
+  if (inVoice) {
+    parts.push('语音频道「' + (evt.voice_channel || '开黑语音') + '」');
+  }
+  if (activeTransfers > 0) {
+    parts.push(activeTransfers + ' 项进行中的文件传输');
+  }
+
+  if (title) {
+    if (inRoom) title.textContent = '联机隧道正在运行中';
+    else if (inVoice) title.textContent = '语音频道正在通话中';
+    else title.textContent = '仍有活跃任务正在运行';
+  }
   if (desc) {
-    desc.textContent = '正在 ' + room + ' 以 ' + roleLabel + ' 身份联机，建议最小化继续后台挂机。';
+    desc.textContent = parts.length
+      ? ('当前正在运行：' + parts.join('、') + '。直接退出会中断连接，建议最小化继续后台挂机。')
+      : '当前仍有活跃连接，建议最小化继续后台挂机。';
   }
   modal.hidden = false;
 }
 
 function hideCloseGuard() {
   const modal = $('closeGuardModal');
+  if (modal) modal.hidden = true;
+}
+
+/* Sound cue toggle */
+function syncSoundToggleUI() {
+  const on = window.LPSound ? window.LPSound.isEnabled() : true;
+  if ($('soundIconOn')) $('soundIconOn').hidden = !on;
+  if ($('soundIconOff')) $('soundIconOff').hidden = on;
+  const btn = $('soundToggleBtn');
+  if (btn) {
+    const tip = on ? '提示音：已开启（点击静音）' : '提示音：已静音（点击开启）';
+    btn.title = tip;
+    btn.setAttribute('aria-label', tip);
+  }
+}
+
+function initSoundToggle() {
+  syncSoundToggleUI();
+  const btn = $('soundToggleBtn');
+  if (!btn || !window.LPSound) return;
+  btn.addEventListener('click', function () {
+    const next = window.LPSound.setEnabled(!window.LPSound.isEnabled());
+    syncSoundToggleUI();
+    if (next) window.LPSound.voiceJoin();
+    toast(next ? '已开启开黑提示音' : '已静音开黑提示音', true);
+  });
+}
+
+/* Collapsible Topology panel */
+const TOPO_COLLAPSE_KEY = 'lanparty.topo_collapsed';
+function applyTopoCollapsed(collapsed) {
+  const grid = $('roomLiveGrid');
+  const panel = $('topoPanel');
+  const btn = $('toggleTopoBtn');
+  if (grid) grid.classList.toggle('topo-collapsed', !!collapsed);
+  if (panel) panel.classList.toggle('collapsed', !!collapsed);
+  if (btn) btn.textContent = collapsed ? '展开' : '收起';
+  try { localStorage.setItem(TOPO_COLLAPSE_KEY, collapsed ? '1' : '0'); } catch (_) {}
+}
+
+function initTopologyCollapse() {
+  let saved = false;
+  try { saved = localStorage.getItem(TOPO_COLLAPSE_KEY) === '1'; } catch (_) {}
+  applyTopoCollapsed(saved);
+  const btn = $('toggleTopoBtn');
+  if (btn) {
+    btn.addEventListener('click', function () {
+      const panel = $('topoPanel');
+      const next = !(panel && panel.classList.contains('collapsed'));
+      applyTopoCollapsed(next);
+    });
+  }
+}
+
+/* Room Invite QR Modal */
+function openInviteQRModal() {
+  const code = (currentStatus && currentStatus.invite_code) || '';
+  if (!code) {
+    toast('当前房间暂未生成邀请口令');
+    return;
+  }
+  const modal = $('inviteQRModal');
+  const container = $('inviteQRContainer');
+  const input = $('inviteQRCodeText');
+  const meta = $('inviteQRMeta');
+  if (!modal || !container) return;
+
+  container.textContent = '';
+  const svg = window.LPQRCode ? window.LPQRCode.renderSVG(code, 204) : null;
+  if (!svg) {
+    toast('口令过长，无法生成二维码，请直接复制口令');
+    return;
+  }
+  container.appendChild(svg);
+  if (input) input.value = code;
+  if (meta) {
+    const room = currentStatus.room_code ? ('#' + currentStatus.room_code) : '';
+    const ip = currentStatus.host_ip || '10.10.0.1';
+    meta.textContent = 'ROOM ' + room + ' · HUB ' + ip;
+  }
+  modal.hidden = false;
+}
+
+function hideInviteQRModal() {
+  const modal = $('inviteQRModal');
   if (modal) modal.hidden = true;
 }
 
@@ -1823,6 +1988,8 @@ function loadForm() {
 
 function init() {
   initTheme();
+  initSoundToggle();
+  initTopologyCollapse();
   loadForm();
   renderServerProfiles();
   refreshPreflight();
@@ -1991,14 +2158,67 @@ function init() {
   $('closeGuardModal').addEventListener('click', function (e) {
     if (e.target === $('closeGuardModal')) hideCloseGuard();
   });
+
+  if ($('showInviteQRBtn')) $('showInviteQRBtn').addEventListener('click', openInviteQRModal);
+  if ($('closeInviteQRBtn')) $('closeInviteQRBtn').addEventListener('click', hideInviteQRModal);
+  if ($('copyInviteQRBtn')) {
+    $('copyInviteQRBtn').addEventListener('click', function () {
+      copyText((currentStatus && currentStatus.invite_code) || '', '房间邀请口令');
+    });
+  }
+  if ($('inviteQRModal')) {
+    $('inviteQRModal').addEventListener('click', function (e) {
+      if (e.target === $('inviteQRModal')) hideInviteQRModal();
+    });
+  }
+
+  // Global desktop keyboard shortcuts
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') {
+      if ($('inviteQRModal') && !$('inviteQRModal').hidden) hideInviteQRModal();
       if ($('createRoomModal') && !$('createRoomModal').hidden) setCreateDrawerOpen(false);
       if ($('settingsModal') && !$('settingsModal').hidden) hideSettingsModal();
       if ($('joinPassModal') && !$('joinPassModal').hidden) hideJoinPassModal();
       if ($('closeGuardModal') && !$('closeGuardModal').hidden) hideCloseGuard();
       if ($('voiceSettingsModal') && !$('voiceSettingsModal').hidden) $('voiceSettingsModal').hidden = true;
       if ($('publishShelfModal') && !$('publishShelfModal').hidden) $('publishShelfModal').hidden = true;
+      return;
+    }
+
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod || e.altKey) return;
+    const k = (e.key || '').toLowerCase();
+
+    if (k === 'm') {
+      e.preventDefault();
+      if (window.LPVoiceUI && typeof window.LPVoiceUI.toggleMute === 'function') {
+        window.LPVoiceUI.toggleMute();
+      }
+      return;
+    }
+    if (k === 'd') {
+      e.preventDefault();
+      if (window.LPVoiceUI && typeof window.LPVoiceUI.toggleDeafen === 'function') {
+        window.LPVoiceUI.toggleDeafen();
+      }
+      return;
+    }
+    if (k === ',') {
+      e.preventDefault();
+      showSettingsModal();
+      return;
+    }
+    if (k === 'k') {
+      e.preventDefault();
+      switchView('session');
+      if (currentStatus && currentStatus.running) {
+        if ($('openPublishShelfBtn') && !$('openPublishShelfBtn').disabled) {
+          $('openPublishShelfBtn').click();
+        }
+      } else if ($('lobbyFilter')) {
+        $('lobbyFilter').focus();
+        $('lobbyFilter').select();
+      }
     }
   });
 
@@ -2048,6 +2268,11 @@ function init() {
   });
   window.runtime.EventsOn('agent:members', renderMembers);
   window.runtime.EventsOn('app:confirm-close', showCloseGuard);
+  window.runtime.EventsOn('app:file-drop', function (evt) {
+    if (window.LPTransferUI && typeof window.LPTransferUI.handleFileDrop === 'function') {
+      window.LPTransferUI.handleFileDrop(evt);
+    }
+  });
   window.runtime.EventsOn('agent:signaling', function (evt) {
     if (evt && evt.message) {
       addLog('sig', evt.message);

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ljyloi/lanparty/internal/agent/transfer"
+	"github.com/ljyloi/lanparty/internal/agent/voice"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
@@ -222,5 +223,63 @@ func TestOpenTransferFolderValidationAndBridgeHelpers(t *testing.T) {
 	}
 	if err := app.ClearCompletedTransfers(); err != nil {
 		t.Fatalf("ClearCompletedTransfers failed on valid manager: %v", err)
+	}
+}
+
+func TestInspectDropPathAndCloseGuardForVoice(t *testing.T) {
+	app := NewApp()
+	defer app.shutdown(nil)
+
+	// 1. InspectDropPath handles file, directory, empty, and missing paths cleanly.
+	tmpDir := t.TempDir()
+	modFile := filepath.Join(tmpDir, "pack.jar")
+	if err := os.WriteFile(modFile, []byte("1234567890"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fInfo, err := app.InspectDropPath(modFile)
+	if err != nil || fInfo.IsDir || fInfo.Name != "pack.jar" || fInfo.Size != 10 {
+		t.Fatalf("InspectDropPath(file) = %+v, err=%v", fInfo, err)
+	}
+	dInfo, err := app.InspectDropPath(tmpDir)
+	if err != nil || !dInfo.IsDir || dInfo.Name == "" {
+		t.Fatalf("InspectDropPath(dir) = %+v, err=%v", dInfo, err)
+	}
+	if _, err := app.InspectDropPath(""); err == nil {
+		t.Fatal("expected error for empty path")
+	}
+	if _, err := app.InspectDropPath(filepath.Join(tmpDir, "missing.bin")); err == nil {
+		t.Fatal("expected error for non-existent path")
+	}
+
+	// 2. Idle app allows immediate close; active voice channel (even without game room) blocks close.
+	if app.beforeClose(nil) {
+		t.Fatal("idle app should allow close")
+	}
+
+	eng, err := voice.NewEngine(voice.Config{LocalPeerID: 1, SessionToken: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	app.voice.mu.Lock()
+	app.voice.engine = eng
+	app.voice.channelID = "lobby:general"
+	app.voice.title = "开黑大厅"
+	app.voice.mu.Unlock()
+
+	if !app.beforeClose(nil) {
+		t.Fatal("expected beforeClose to block when active voice channel is connected")
+	}
+	inVoice, label := app.voice.activeChannelInfo()
+	if !inVoice || label != "开黑大厅" {
+		t.Fatalf("activeChannelInfo = (%v, %q), want (true, 开黑大厅)", inVoice, label)
+	}
+
+	app.mu.Lock()
+	app.forceQuit = true
+	app.mu.Unlock()
+	if app.beforeClose(nil) {
+		t.Fatal("expected forceQuit to bypass beforeClose guard")
 	}
 }

@@ -100,6 +100,19 @@ func (vs *voiceSession) shouldLeaveOnRoomExit() bool {
 	return vs.engine != nil && vs.inGameRoom && !vs.surviving
 }
 
+func (vs *voiceSession) activeChannelInfo() (bool, string) {
+	vs.mu.Lock()
+	defer vs.mu.Unlock()
+	if vs.engine == nil {
+		return false, ""
+	}
+	label := strings.TrimSpace(vs.title)
+	if label == "" {
+		label = vs.channelID
+	}
+	return true, label
+}
+
 func (vs *voiceSession) pttSupportedLocked() bool {
 	if vs.engine != nil {
 		return vs.engine.HotkeySupported()
