@@ -45,6 +45,7 @@ const (
 	wmNull          = 0x0000
 	wmDestroy       = 0x0002
 	wmClose         = 0x0010
+	wmCancelMode    = 0x001F
 	wmContextMenu   = 0x007B
 	wmLButtonUp     = 0x0202
 	wmLButtonDblClk = 0x0203
@@ -157,6 +158,8 @@ func newPlatformTray() platformTray {
 	return &windowsTray{}
 }
 
+func activatePlatformWindow() {}
+
 func (t *windowsTray) Start(cb trayCallbacks, initial trayMenuSnapshot) bool {
 	t.mu.Lock()
 	t.cb = cb
@@ -185,6 +188,8 @@ func (t *windowsTray) Stop() {
 	done := t.done
 	t.mu.RUnlock()
 	if hwnd != 0 {
+		// Dismiss any open modal TrackPopupMenu before requesting window close.
+		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmCancelMode, 0, 0)
 		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
 	}
 	if done != nil {
@@ -282,7 +287,6 @@ func (t *windowsTray) runLoop(ready chan<- bool) {
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
 
-	t.notifyIcon(nimDelete, "")
 	if owned && hicon != 0 {
 		_, _, _ = procDestroyIcon.Call(uintptr(hicon))
 	}
@@ -476,6 +480,7 @@ func windowsTrayWndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr)
 			t.notifyIcon(nimModify, tip)
 			return 0
 		case wmClose:
+			t.notifyIcon(nimDelete, "")
 			_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 			return 0
 		case wmDestroy:

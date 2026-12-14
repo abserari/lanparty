@@ -4,7 +4,10 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"image/color"
 	"image/png"
+	"os"
 	"sync"
 	"sync/atomic"
 
@@ -72,6 +75,8 @@ func newPlatformTray() platformTray {
 	return &linuxTray{}
 }
 
+func activatePlatformWindow() {}
+
 func decodePNGToSNIPixmap(data []byte, target int) []sniPixmap {
 	img, err := png.Decode(bytes.NewReader(data))
 	if err != nil {
@@ -87,16 +92,39 @@ func decodePNGToSNIPixmap(data []byte, target int) []sniPixmap {
 	}
 	buf := make([]byte, target*target*4)
 	for y := 0; y < target; y++ {
-		sy := b.Min.Y + (y*srcH)/target
+		y0 := b.Min.Y + (y*srcH)/target
+		y1 := b.Min.Y + ((y+1)*srcH)/target
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
 		for x := 0; x < target; x++ {
-			sx := b.Min.X + (x*srcW)/target
-			r, g, bl, a := img.At(sx, sy).RGBA()
-			// StatusNotifierItem IconPixmap expects network-byte-order ARGB32 (A, R, G, B).
+			x0 := b.Min.X + (x*srcW)/target
+			x1 := b.Min.X + ((x+1)*srcW)/target
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var sumA, sumR, sumG, sumB, count uint64
+			for sy := y0; sy < y1 && sy < b.Max.Y; sy++ {
+				for sx := x0; sx < x1 && sx < b.Max.X; sx++ {
+					c := color.NRGBAModel.Convert(img.At(sx, sy)).(color.NRGBA)
+					sumA += uint64(c.A)
+					// Weight RGB by alpha so transparent border pixels don't darken edges.
+					w := uint64(c.A)
+					sumR += uint64(c.R) * w
+					sumG += uint64(c.G) * w
+					sumB += uint64(c.B) * w
+					count++
+				}
+			}
 			off := (y*target + x) * 4
-			buf[off+0] = byte(a >> 8)
-			buf[off+1] = byte(r >> 8)
-			buf[off+2] = byte(g >> 8)
-			buf[off+3] = byte(bl >> 8)
+			if count == 0 || sumA == 0 {
+				continue
+			}
+			avgA := byte(sumA / count)
+			buf[off+0] = avgA
+			buf[off+1] = byte(sumR / sumA)
+			buf[off+2] = byte(sumG / sumA)
+			buf[off+3] = byte(sumB / sumA)
 		}
 	}
 	return []sniPixmap{{
@@ -111,12 +139,20 @@ func (t *linuxTray) Start(cb trayCallbacks, initial trayMenuSnapshot) bool {
 	if err != nil {
 		return false
 	}
+	fail := func() bool {
+		t.mu.Lock()
+		if t.conn == conn {
+			t.conn = nil
+		}
+		t.mu.Unlock()
+		_ = conn.Close()
+		return false
+	}
 
 	// Verify a StatusNotifierWatcher daemon is active before claiming tray availability.
 	var hasWatcher bool
 	if err := conn.BusObject().Call("org.freedesktop.DBus.NameHasOwner", 0, sniWatcherName).Store(&hasWatcher); err != nil || !hasWatcher {
-		_ = conn.Close()
-		return false
+		return fail()
 	}
 
 	t.mu.Lock()
@@ -133,8 +169,7 @@ func (t *linuxTray) Start(cb trayCallbacks, initial trayMenuSnapshot) bool {
 	menuProps := &linuxMenuProps{}
 
 	if err := conn.Export(sni, sniObjectPath, sniInterface); err != nil {
-		_ = conn.Close()
-		return false
+		return fail()
 	}
 	_ = conn.Export(sniProps, sniObjectPath, dbusPropsIface)
 	_ = conn.Export(introspect.NewIntrospectable(&introspect.Node{
@@ -147,8 +182,7 @@ func (t *linuxTray) Start(cb trayCallbacks, initial trayMenuSnapshot) bool {
 	}), sniObjectPath, "org.freedesktop.DBus.Introspectable")
 
 	if err := conn.Export(menu, menuObjectPath, menuInterface); err != nil {
-		_ = conn.Close()
-		return false
+		return fail()
 	}
 	_ = conn.Export(menuProps, menuObjectPath, dbusPropsIface)
 	_ = conn.Export(introspect.NewIntrospectable(&introspect.Node{
@@ -160,15 +194,19 @@ func (t *linuxTray) Start(cb trayCallbacks, initial trayMenuSnapshot) bool {
 		},
 	}), menuObjectPath, "org.freedesktop.DBus.Introspectable")
 
-	watcher := conn.Object(sniWatcherName, sniWatcherPath)
-	names := conn.Names()
-	if len(names) == 0 {
-		_ = conn.Close()
-		return false
+	serviceName := fmt.Sprintf("org.kde.StatusNotifierItem-%d-1", os.Getpid())
+	reply, err := conn.RequestName(serviceName, dbus.NameFlagDoNotQueue)
+	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		names := conn.Names()
+		if len(names) == 0 {
+			return fail()
+		}
+		serviceName = names[0]
 	}
-	if err := watcher.Call(sniWatcherName+".RegisterStatusNotifierItem", 0, names[0]).Err; err != nil {
-		_ = conn.Close()
-		return false
+
+	watcher := conn.Object(sniWatcherName, sniWatcherPath)
+	if err := watcher.Call(sniWatcherName+".RegisterStatusNotifierItem", 0, serviceName).Err; err != nil {
+		return fail()
 	}
 	return true
 }
@@ -276,15 +314,21 @@ type linuxSNIProps struct{ tray *linuxTray }
 
 func (p *linuxSNIProps) allLocked() map[string]dbus.Variant {
 	return map[string]dbus.Variant{
-		"Category":   dbus.MakeVariant("ApplicationStatus"),
-		"Id":         dbus.MakeVariant("lanparty-gui"),
-		"Title":      dbus.MakeVariant("LANParty"),
-		"Status":     dbus.MakeVariant("Active"),
-		"WindowId":   dbus.MakeVariant(uint32(0)),
-		"IconName":   dbus.MakeVariant(""),
-		"IconPixmap": dbus.MakeVariant(p.tray.pixmaps),
-		"ItemIsMenu": dbus.MakeVariant(false),
-		"Menu":       dbus.MakeVariant(menuObjectPath),
+		"Category":            dbus.MakeVariant("ApplicationStatus"),
+		"Id":                  dbus.MakeVariant("lanparty-gui"),
+		"Title":               dbus.MakeVariant("LANParty"),
+		"Status":              dbus.MakeVariant("Active"),
+		"WindowId":            dbus.MakeVariant(uint32(0)),
+		"IconName":            dbus.MakeVariant(""),
+		"IconThemePath":       dbus.MakeVariant(""),
+		"IconPixmap":          dbus.MakeVariant(p.tray.pixmaps),
+		"OverlayIconName":     dbus.MakeVariant(""),
+		"OverlayIconPixmap":   dbus.MakeVariant([]sniPixmap{}),
+		"AttentionIconName":   dbus.MakeVariant(""),
+		"AttentionIconPixmap": dbus.MakeVariant([]sniPixmap{}),
+		"AttentionMovieName":  dbus.MakeVariant(""),
+		"ItemIsMenu":          dbus.MakeVariant(false),
+		"Menu":                dbus.MakeVariant(menuObjectPath),
 		"ToolTip": dbus.MakeVariant(sniToolTip{
 			Title: p.tray.snap.Tooltip,
 		}),
@@ -298,7 +342,10 @@ func (p *linuxSNIProps) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
 	if v, ok := all[prop]; ok {
 		return v, nil
 	}
-	return dbus.Variant{}, dbus.MakeFailedError(nil)
+	return dbus.Variant{}, &dbus.Error{
+		Name: "org.freedesktop.DBus.Error.InvalidArgs",
+		Body: []any{"unknown property: " + prop},
+	}
 }
 
 func (p *linuxSNIProps) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {

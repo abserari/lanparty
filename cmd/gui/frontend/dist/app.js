@@ -1887,9 +1887,14 @@ function syncCloseToTrayPref(enabled) {
   }
 }
 
+function applyTrayAvailability(avail) {
+  trayAvailableState = !!avail;
+  const row = $('closeToTrayRow');
+  if (row) row.hidden = !trayAvailableState;
+}
+
 function initTrayPreference() {
   const toggle = $('closeToTray');
-  const row = $('closeToTrayRow');
   let saved = false;
   try { saved = localStorage.getItem(CLOSE_TO_TRAY_KEY) === '1'; } catch (_) {}
   if (toggle) {
@@ -1902,10 +1907,14 @@ function initTrayPreference() {
   syncCloseToTrayPref(saved);
 
   if (typeof backend().TrayAvailable === 'function') {
-    backend().TrayAvailable().then(function (avail) {
-      trayAvailableState = !!avail;
-      if (row) row.hidden = !trayAvailableState;
-    }).catch(function () {});
+    backend().TrayAvailable().then(applyTrayAvailability).catch(function () {});
+  }
+  if (window.runtime && typeof window.runtime.EventsOn === 'function') {
+    window.runtime.EventsOn('app:tray-state', function (evt) {
+      if (evt && typeof evt.available === 'boolean') {
+        applyTrayAvailability(evt.available);
+      }
+    });
   }
 }
 

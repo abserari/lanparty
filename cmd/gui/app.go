@@ -199,13 +199,14 @@ func (a *App) startup(ctx context.Context) {
 			a.handleNativeFileDrop(x, y, paths)
 		})
 		if a.tray != nil {
-			a.tray.start(trayCallbacks{
+			avail := a.tray.start(trayCallbacks{
 				OnShow:       a.ShowWindow,
 				OnCopyInvite: a.copyInviteFromTray,
 				OnToggleMute: a.toggleVoiceMuteFromTray,
 				OnToggleDeaf: a.toggleVoiceDeafenFromTray,
 				OnQuit:       a.ForceQuit,
 			}, a.currentTrayState())
+			a.emit("app:tray-state", map[string]bool{"available": avail})
 		}
 	}
 }
@@ -288,6 +289,7 @@ func (a *App) ShowWindow() {
 	if ctx != nil {
 		wailsruntime.WindowShow(ctx)
 		wailsruntime.WindowUnminimise(ctx)
+		activatePlatformWindow()
 	}
 }
 

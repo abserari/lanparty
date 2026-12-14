@@ -55,6 +55,10 @@ func newPlatformTray() platformTray {
 	return &darwinTray{}
 }
 
+func activatePlatformWindow() {
+	C.lpDarwinActivateApp()
+}
+
 func boolToCInt(b bool) C.int {
 	if b {
 		return 1
@@ -141,7 +145,6 @@ func lpDarwinTrayAction(action C.int) {
 
 	switch int(action) {
 	case darwinActionShow:
-		C.lpDarwinActivateApp()
 		if cb.OnShow != nil {
 			go cb.OnShow()
 		}
