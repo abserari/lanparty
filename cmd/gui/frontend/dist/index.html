@@ -508,7 +508,6 @@
         <button class="chip-btn" type="button" data-preset-game="Don't Starve Together" data-preset-port="10999">饥荒 <span class="port">10999</span></button>
         <button class="chip-btn" type="button" data-preset-game="CS2" data-preset-port="27015">CS2 <span class="port">27015</span></button>
         <button class="chip-btn" type="button" data-preset-game="Left 4 Dead 2" data-preset-port="27015">求生之路 2 <span class="port">27015</span></button>
-        <button class="chip-btn" type="button" data-preset-game="Sunshine / Moonlight" data-preset-port="47989">串流 Sunshine <span class="port">47989</span></button>
       </div>
       <div class="form-grid two">
         <div class="field">
@@ -658,6 +657,14 @@
         <span id="voiceModalRouteDesc" class="muted" style="font-size:12px;">可在大厅直接开麦，或进入游戏房后自动优选房主直连</span>
       </div>
 
+      <div class="voice-device-bar">
+        <span class="voice-device-bar-title">麦克风与耳机设备（切换即时生效）</span>
+        <div class="voice-device-bar-actions">
+          <button id="refreshAudioDevicesBtn" class="btn btn-xs" type="button" title="重新扫描系统麦克风与耳机列表">刷新设备</button>
+          <button id="testVoiceOutputBtn" class="btn btn-xs" type="button" title="通过当前选中的输出设备播放测试提示音">试听耳机</button>
+        </div>
+      </div>
+
       <div class="form-grid two">
         <div class="field">
           <label for="voiceInputDevice">输入设备（麦克风）</label>
@@ -687,6 +694,8 @@
           </select>
         </div>
       </div>
+
+      <div id="voiceDeviceHint" class="voice-device-hint">正在检测系统音频设备...</div>
 
       <div class="field">
         <label for="voiceVADThreshold">自由麦灵敏度阈值（实时音量电平）<span id="voiceVADVal" class="mono muted" style="margin-left:8px;">2.5%</span></label>
@@ -740,7 +749,6 @@
       </label>
 
       <div class="modal-actions">
-        <button id="refreshAudioDevicesBtn" class="btn" type="button">刷新音频设备</button>
         <button id="saveVoiceSettingsBtn" class="btn btn-primary" type="button">应用设置</button>
       </div>
     </div>

@@ -32,6 +32,53 @@
     window.runtime.EventsEmit(ev, data);
   }
 
+  // Provide realistic demo audio devices in the browser docs preview when real devices aren't exposed.
+  (function installPreviewAudioDevices() {
+    const demoDevices = [
+      { deviceId: 'demo-mic-1', kind: 'audioinput', label: 'HyperX QuadCast S (USB 麦克风)', groupId: 'g1' },
+      { deviceId: 'demo-mic-2', kind: 'audioinput', label: 'AirPods Pro Hands-Free', groupId: 'g2' },
+      { deviceId: 'demo-out-1', kind: 'audiooutput', label: 'HyperX Cloud II Wireless 耳机', groupId: 'g1' },
+      { deviceId: 'demo-out-2', kind: 'audiooutput', label: 'Realtek(R) Audio 桌面音箱', groupId: 'g3' },
+      { deviceId: 'demo-out-3', kind: 'audiooutput', label: 'HDMI 显示器音频', groupId: 'g4' },
+    ];
+    try {
+      if (!navigator.mediaDevices) {
+        Object.defineProperty(navigator, 'mediaDevices', {
+          configurable: true,
+          value: {
+            enumerateDevices: async () => demoDevices,
+            addEventListener: () => {},
+          },
+        });
+      } else {
+        const origEnum = navigator.mediaDevices.enumerateDevices
+          ? navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices)
+          : null;
+        navigator.mediaDevices.enumerateDevices = async function () {
+          if (origEnum) {
+            try {
+              const real = await origEnum();
+              if (Array.isArray(real) && real.some((d) => d && d.label)) {
+                return real;
+              }
+            } catch (_) {}
+          }
+          return demoDevices;
+        };
+      }
+      const ACtx = window.AudioContext || window.webkitAudioContext;
+      if (ACtx && ACtx.prototype && typeof ACtx.prototype.setSinkId === 'function') {
+        const origSink = ACtx.prototype.setSinkId;
+        ACtx.prototype.setSinkId = function (id) {
+          if (typeof id === 'string' && id.indexOf('demo-') === 0) {
+            return Promise.resolve();
+          }
+          return origSink.call(this, id);
+        };
+      }
+    } catch (_) {}
+  })();
+
   const DEMO_INVITE =
     'LP1-eyJzIjoid3NzOi8vcGFydHkuZXhhbXBsZS5jb206ODQ0My93cyIsInIiOiI4ODQ4IiwicCI6IiIsImciOiJNaW5lY3JhZnQifQ';
 
