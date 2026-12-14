@@ -1246,3 +1246,36 @@ func TestVPSRelayHardCapAndDynamicFallbackTightening(t *testing.T) {
 			gotRelay, gotBadge, finalView.Route, finalView.PathBadge)
 	}
 }
+
+func TestRouteFromPathKindEnforcesRelayAheadOfHostForwardAndTargetConflictGuard(t *testing.T) {
+	// Guest<->Guest over a relayed Host MUST map to RouteVPSRelay (1 MB/s hard cap), never RouteHostForward (4 MB/s).
+	if got := RouteFromPathKind(netstack.PathRelay, false, true); got != RouteVPSRelay {
+		t.Fatalf("RouteFromPathKind(PathRelay, false, viaHost=true) = %s, want %s", got, RouteVPSRelay)
+	}
+	if got := RouteFromPathKind(netstack.PathIPv4Direct, false, true); got != RouteHostForward {
+		t.Fatalf("RouteFromPathKind(PathIPv4Direct, false, viaHost=true) = %s, want %s", got, RouteHostForward)
+	}
+
+	// Concurrent downloads targeting the exact same destination directory must be rejected.
+	mgr := NewManager(ManagerConfig{
+		LocalPeerID: 2,
+		LocalRole:   protocol.RoleGuest,
+		BindIP:      "127.0.0.1",
+		Send:        func(mt protocol.MessageType, p any) error { return nil },
+	})
+	defer mgr.Close()
+
+	mgr.HandleShelfSync(protocol.ShelfSyncEvent{
+		RoomCode: "room1",
+		Items: []protocol.ShelfItem{
+			{ShareID: "sh1", OwnerPeerID: 1, OwnerName: "Host", Name: "modpack", Kind: "directory", TotalBytes: 1024, FileCount: 2, RootHash: "abc"},
+		},
+	})
+	dest := t.TempDir()
+	if _, err := mgr.DownloadFromShelf("sh1", dest, true); err != nil {
+		t.Fatalf("first DownloadFromShelf failed: %v", err)
+	}
+	if _, err := mgr.DownloadFromShelf("sh1", dest, true); err == nil {
+		t.Fatalf("expected second concurrent DownloadFromShelf to same destDir to be rejected")
+	}
+}

@@ -499,6 +499,10 @@ func (m *Manager) AcceptOfferIncremental(transferID, saveDir string, incremental
 		}
 		destDir = joined
 	}
+	if err := m.checkActiveReceiveTargetConflictLocked(destDir, offer.Kind, offer.Name); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	delete(m.pendingOffers, transferID)
 
 	route, policy := m.initialRoutePolicyLocked(offer.FromPeerID, false)
@@ -922,6 +926,10 @@ func (m *Manager) DownloadFromShelf(shareID, saveDir string, incrementalSync boo
 		}
 		destDir = joined
 	}
+	if err := m.checkActiveReceiveTargetConflictLocked(destDir, item.Kind, item.Name); err != nil {
+		m.mu.Unlock()
+		return "", err
+	}
 
 	idSuffix, err := generateRandomToken(6)
 	if err != nil {
@@ -1220,6 +1228,10 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 			return
 		}
 
+		// Refresh rate-limit settings after route negotiation so SetRateLimit calls
+		// during StateProbing are never lost.
+		userLimit = m.userRateLimit
+		gameProtect = m.gameProtect
 		limiter := NewRateLimiter(effectiveLimit(route, userLimit, gameProtect))
 		mt.limiter = limiter
 		mt.view.Route = route
@@ -1232,11 +1244,35 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 		m.emitProgress(initView)
 
 		var (
-			routeMu      sync.Mutex
-			currentRoute = route
-			currentBadge = policy.FullBadge
-			currentWarn  = policy.Warning
+			routeMu            sync.Mutex
+			shortcutActiveFlag = usedShortcut
+			currentRoute       = route
+			currentBadge       = policy.FullBadge
+			currentWarn        = policy.Warning
 		)
+
+		// Keep active /32 shortcut alive during long local incremental disk scans or slow chunks
+		// so the 60s idle reaper never tears down a healthy direct transfer mid-flight.
+		if usedShortcut && m.cfg.Shortcut != nil && remotePeerID != 0 {
+			go func() {
+				ticker := time.NewTicker(20 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-pullCtx.Done():
+						return
+					case <-ticker.C:
+						routeMu.Lock()
+						stillShortcut := shortcutActiveFlag
+						routeMu.Unlock()
+						if !stillShortcut {
+							return
+						}
+						m.cfg.Shortcut.Touch(remotePeerID)
+					}
+				}
+			}()
+		}
 
 		onTouch := func() {
 			if remotePeerID == 0 {
@@ -1245,40 +1281,47 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 			gp := m.isGameProtect()
 			ul := m.currentUserRateLimit()
 
-			if usedShortcut && m.cfg.Shortcut != nil {
+			routeMu.Lock()
+			checkShortcut := shortcutActiveFlag
+			routeMu.Unlock()
+
+			if checkShortcut && m.cfg.Shortcut != nil {
 				m.cfg.Shortcut.Touch(remotePeerID)
-				if active, _ := m.cfg.Shortcut.IsDirectActive(remotePeerID); !active {
-					// Direct shortcut dropped mid-transfer -> fall back to Host forwarding (or VPS Relay if Host link is relayed).
-					_, fbPathKind, hasPeer := m.lookupPeer(remotePeerID)
-					fallbackRoute := RouteHostForward
-					if hasPeer && fbPathKind == netstack.PathRelay {
-						fallbackRoute = RouteVPSRelay
-					}
-					var (
-						changed  bool
-						newRoute RouteKind
-						newBadge string
-						newWarn  string
-					)
-					routeMu.Lock()
-					if currentRoute == RouteShortcutDirect {
-						fbPolicy := PolicyForRoute(fallbackRoute, gp)
-						currentRoute = fallbackRoute
-						currentBadge = fbPolicy.FullBadge
-						currentWarn = fbPolicy.Warning
-						newRoute, newBadge, newWarn = currentRoute, currentBadge, currentWarn
-						changed = true
-					}
-					routeMu.Unlock()
-					if changed {
-						limiter.SetLimit(effectiveLimit(newRoute, ul, gp))
-						m.mu.Lock()
-						mt.view.Route = newRoute
-						mt.view.PathBadge = newBadge
-						mt.view.Warning = newWarn
-						mt.view.UpdatedAt = time.Now()
-						m.mu.Unlock()
-					}
+				if active, _ := m.cfg.Shortcut.IsDirectActive(remotePeerID); active {
+					return
+				}
+				// Direct shortcut dropped mid-transfer -> clear shortcutActiveFlag so future
+				// onTouch calls keep tracking PeerLookup (e.g. Host falling back to VPS Relay).
+				_, fbPathKind, hasPeer := m.lookupPeer(remotePeerID)
+				fallbackRoute := RouteHostForward
+				if hasPeer && fbPathKind == netstack.PathRelay {
+					fallbackRoute = RouteVPSRelay
+				}
+				var (
+					changed  bool
+					newRoute RouteKind
+					newBadge string
+					newWarn  string
+				)
+				routeMu.Lock()
+				shortcutActiveFlag = false
+				if currentRoute == RouteShortcutDirect {
+					fbPolicy := PolicyForRoute(fallbackRoute, gp)
+					currentRoute = fallbackRoute
+					currentBadge = fbPolicy.FullBadge
+					currentWarn = fbPolicy.Warning
+					newRoute, newBadge, newWarn = currentRoute, currentBadge, currentWarn
+					changed = true
+				}
+				routeMu.Unlock()
+				if changed {
+					limiter.SetLimit(effectiveLimit(newRoute, ul, gp))
+					m.mu.Lock()
+					mt.view.Route = newRoute
+					mt.view.PathBadge = newBadge
+					mt.view.Warning = newWarn
+					mt.view.UpdatedAt = time.Now()
+					m.mu.Unlock()
 				}
 				return
 			}
@@ -1839,6 +1882,33 @@ func (m *Manager) PendingShelfPullRequests() []protocol.ShelfPullRequest {
 	return out
 }
 
+func (m *Manager) checkActiveReceiveTargetConflictLocked(destDir, kind, name string) error {
+	cleanDest := filepath.Clean(destDir)
+	for _, mt := range m.transfers {
+		if mt == nil || mt.view.Direction != DirectionReceive {
+			continue
+		}
+		switch mt.view.State {
+		case StatePending, StateProbing, StateTransferring:
+		default:
+			continue
+		}
+		otherDest := filepath.Clean(mt.destDir)
+		if kind == "file" && mt.view.Kind == "file" {
+			if otherDest == cleanDest && mt.view.Name == name {
+				return fmt.Errorf("another active download is already writing %q in %s", name, cleanDest)
+			}
+			continue
+		}
+		if otherDest == cleanDest ||
+			strings.HasPrefix(otherDest, cleanDest+string(filepath.Separator)) ||
+			strings.HasPrefix(cleanDest, otherDest+string(filepath.Separator)) {
+			return fmt.Errorf("another active download is already writing to destination %s", cleanDest)
+		}
+	}
+	return nil
+}
+
 // Close stops all active transfers and shuts down the local transfer HTTP server.
 func (m *Manager) Close() error {
 	m.mu.Lock()
@@ -1857,6 +1927,9 @@ func (m *Manager) Close() error {
 
 	m.cancel()
 	m.activePullWG.Wait()
+	if m.client != nil && m.client.httpClient != nil {
+		m.client.httpClient.CloseIdleConnections()
+	}
 	return m.server.Close()
 }
 

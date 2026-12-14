@@ -868,13 +868,14 @@ func (a *Agent) Run(ctx context.Context) error {
 		},
 		OnRoomRoster: func(evt protocol.RoomRosterEvent) {
 			updateRosterMap(evt.Members)
-			online := make(map[uint64]bool, len(evt.Members))
+			// Keep /32 shortcuts alive across transient reconnect-grace Online:false blips
+			// so Guests do not enter an asymmetric WireGuard reverse-path blackhole;
+			// permanent departures remove the peer from evt.Members (and fire OnPeerLeft).
+			present := make(map[uint64]bool, len(evt.Members))
 			for _, m := range evt.Members {
-				if m.Online {
-					online[m.PeerID] = true
-				}
+				present[m.PeerID] = true
 			}
-			sm.PruneMissingPeers(online)
+			sm.PruneMissingPeers(present)
 			if a.onRosterChange != nil {
 				a.onRosterChange(evt.Members)
 			}
@@ -1049,12 +1050,20 @@ func (a *Agent) Run(ctx context.Context) error {
 			var reprobe netstack.ProbeResult
 			if !a.cfg.DisableDirect {
 				targets, _ := resolveProbeTargets(runCtx, a.cfg)
-				probeTarget = targets.RelayAddr
+				if targets.RelayAddr != "" {
+					probeTarget = targets.RelayAddr
+				} else if probeTarget == "" {
+					refreshMu.Lock()
+					probeTarget = currentRelayTarget
+					refreshMu.Unlock()
+				}
 				if targets.Echo2Addr != "" {
 					echo2Target = targets.Echo2Addr
 				}
 				reprobe = bind.ProbeEndpointsWithEcho2(runCtx, probeTarget, echo2Target)
-				endpoints = reprobe.Endpoints
+				if reprobe.Endpoints.V4 != "" || reprobe.Endpoints.V6 != "" || reprobe.Endpoints.LAN != "" {
+					endpoints = reprobe.Endpoints
+				}
 				refreshMu.Lock()
 				pm := activePortMapping
 				refreshMu.Unlock()
@@ -1084,6 +1093,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 
 			sigClient = nextClient
+			sigMu.Lock()
+			activeSig = sigClient
+			sigMu.Unlock()
 			if rejoined.ResumeToken != "" {
 				resumeToken = rejoined.ResumeToken
 			}
@@ -1107,13 +1119,11 @@ func (a *Agent) Run(ctx context.Context) error {
 			reconcilePeers(rejoined.Peers)
 			if len(rejoined.Members) > 0 {
 				updateRosterMap(rejoined.Members)
-				online := make(map[uint64]bool, len(rejoined.Members))
+				present := make(map[uint64]bool, len(rejoined.Members))
 				for _, m := range rejoined.Members {
-					if m.Online {
-						online[m.PeerID] = true
-					}
+					present[m.PeerID] = true
 				}
-				sm.PruneMissingPeers(online)
+				sm.PruneMissingPeers(present)
 			}
 			if a.onRosterChange != nil && len(rejoined.Members) > 0 {
 				a.onRosterChange(rejoined.Members)

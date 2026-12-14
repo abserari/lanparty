@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os/exec"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/ljyloi/lanparty/pkg/protocol"
 	"golang.org/x/sys/windows"
 )
 
@@ -33,9 +35,17 @@ func winFirewallRuleDisplayName(adapterName string) string {
 // targeted broadcast/multicast routes, a virtual-subnet-scoped inbound Windows Firewall
 // allow rule, and switches the adapter's Windows Firewall profile from Public to Private.
 func ConfigureAdapter(cfg AdapterConfig) error {
+	subnet := netip.MustParsePrefix(protocol.VirtualSubnetCIDR)
+	ip, err := netip.ParseAddr(cfg.VirtualIP)
+	if err != nil || !ip.Is4() || !subnet.Contains(ip) || ip.As4()[3] == 0 || ip.As4()[3] == 255 {
+		return fmt.Errorf("invalid virtual IPv4 address %q for %s", cfg.VirtualIP, subnet)
+	}
+	if cfg.SubnetCIDR != "" && cfg.SubnetCIDR != protocol.VirtualSubnetCIDR {
+		return fmt.Errorf("unsupported virtual subnet %q, expected %s", cfg.SubnetCIDR, subnet)
+	}
 	mask := "255.255.255.0"
-	subnetCIDR := "10.10.0.0/24"
-	if _, ipNet, err := net.ParseCIDR(cfg.SubnetCIDR); err == nil && len(ipNet.Mask) == 4 {
+	subnetCIDR := protocol.VirtualSubnetCIDR
+	if _, ipNet, err := net.ParseCIDR(subnetCIDR); err == nil && len(ipNet.Mask) == 4 {
 		mask = fmt.Sprintf("%d.%d.%d.%d", ipNet.Mask[0], ipNet.Mask[1], ipNet.Mask[2], ipNet.Mask[3])
 		subnetCIDR = ipNet.String()
 	}
@@ -66,8 +76,8 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 		}
 	}
 
-	// Cancel any prior background setup goroutine for this adapter name, then launch
-	// scoped Windows Firewall rule + NLA Private profile setup asynchronously.
+	// Cancel and wait for any prior background setup goroutine for this adapter name so
+	// an older PowerShell Remove-NetFirewallRule cannot race and delete the newly created rule.
 	profileCtx, cancel := context.WithCancel(context.Background())
 	task := &winProfileTask{
 		cancel: cancel,
@@ -79,6 +89,10 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 	winProfileMu.Unlock()
 	if prev != nil {
 		prev.cancel()
+		select {
+		case <-prev.done:
+		case <-time.After(3 * time.Second):
+		}
 	}
 
 	go func() {
@@ -143,9 +157,15 @@ func setupFirewallAndPrivateProfile(ctx context.Context, adapterName, subnetCIDR
 			"LANPARTY_SUBNET="+subnetCIDR,
 			"LANPARTY_FW_RULE="+ruleName,
 		)
-		if out, err := cmd.CombinedOutput(); err == nil {
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			// CleanupAdapter canceled us while PowerShell was running; ensure no rule is left behind.
+			_ = runNetsh("advfirewall", "firewall", "delete", "rule", fmt.Sprintf("name=%s", ruleName))
+			return
+		}
+		if err == nil {
 			log.Printf("[netcfg/windows] inbound firewall rule added adapter=%s subnet=%s", adapterName, subnetCIDR)
-		} else if ctx.Err() == nil {
+		} else {
 			log.Printf("[netcfg/windows] warning: failed to add inbound firewall rule for %s: %v (%s)",
 				adapterName, err, string(out))
 		}

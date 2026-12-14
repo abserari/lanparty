@@ -249,7 +249,7 @@ jobs:
           CLEAN_VER="${RELEASE_VERSION#v}"
           IFS='.' read -r MAJ MIN PAT_REST <<< "${CLEAN_VER}"
           PAT="${PAT_REST%%[-+]*}"
-          VER_CODE=$(( ${MAJ:-0} * 10000 + ${MIN:-0} * 100 + ${PAT:-0} ))
+          VER_CODE=$(( 10#${MAJ:-0} * 10000 + 10#${MIN:-0} * 100 + 10#${PAT:-0} ))
           if [ "${VER_CODE}" -le 0 ]; then
             VER_CODE=1
           fi

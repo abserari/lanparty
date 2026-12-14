@@ -46,35 +46,38 @@ if ($ActualDllHash -ne $WintunDllSha256) {
 Write-Host "==> Verified official Wintun $WintunVersion amd64 DLL (SHA-256 OK)"
 
 Write-Host "==> Embedding Windows icon, UAC requireAdministrator manifest, and version info..."
-go run github.com/tc-hib/go-winres@v0.3.3 make `
-    --in (Join-Path $RepoRoot "deploy\windows\winres.json") `
-    --out (Join-Path $RepoRoot "cmd\gui\rsrc") `
-    --arch amd64 `
-    --product-version $WinFileVersion `
-    --file-version $WinFileVersion
-if ($LASTEXITCODE -ne 0) { throw "go-winres failed" }
+$SysoPath = Join-Path $RepoRoot "cmd\gui\rsrc_windows_amd64.syso"
+try {
+    go run github.com/tc-hib/go-winres@v0.3.3 make `
+        --in (Join-Path $RepoRoot "deploy\windows\winres.json") `
+        --out (Join-Path $RepoRoot "cmd\gui\rsrc") `
+        --arch amd64 `
+        --product-version $WinFileVersion `
+        --file-version $WinFileVersion
+    if ($LASTEXITCODE -ne 0) { throw "go-winres failed" }
 
-$BaseLdflags = "-s -w -X github.com/ljyloi/lanparty/internal/version.Version=$Version"
-if ($Commit -ne "") {
-    $BaseLdflags = "$BaseLdflags -X github.com/ljyloi/lanparty/internal/version.Commit=$Commit"
+    $BaseLdflags = "-s -w -X github.com/ljyloi/lanparty/internal/version.Version=$Version"
+    if ($Commit -ne "") {
+        $BaseLdflags = "$BaseLdflags -X github.com/ljyloi/lanparty/internal/version.Commit=$Commit"
+    }
+
+    $env:CGO_ENABLED = "0"
+    $env:GOOS = "windows"
+    $env:GOARCH = "amd64"
+
+    Write-Host "==> Building Windows amd64 binaries (Version=$Version)..."
+    go build -trimpath -ldflags $BaseLdflags -o (Join-Path $WorkDir "lanparty-server.exe") ./cmd/server
+    if ($LASTEXITCODE -ne 0) { throw "build lanparty-server.exe failed" }
+
+    go build -trimpath -ldflags $BaseLdflags -o (Join-Path $StageDir "lanparty-agent.exe") ./cmd/agent
+    if ($LASTEXITCODE -ne 0) { throw "build lanparty-agent.exe failed" }
+
+    go build -tags production -trimpath -ldflags "-H=windowsgui $BaseLdflags" -o (Join-Path $StageDir "lanparty-gui.exe") ./cmd/gui
+    if ($LASTEXITCODE -ne 0) { throw "build lanparty-gui.exe failed" }
+} finally {
+    # Clean up generated .syso from source tree even on build failure
+    Remove-Item -Force -ErrorAction SilentlyContinue $SysoPath
 }
-
-$env:CGO_ENABLED = "0"
-$env:GOOS = "windows"
-$env:GOARCH = "amd64"
-
-Write-Host "==> Building Windows amd64 binaries (Version=$Version)..."
-go build -trimpath -ldflags $BaseLdflags -o (Join-Path $WorkDir "lanparty-server.exe") ./cmd/server
-if ($LASTEXITCODE -ne 0) { throw "build lanparty-server.exe failed" }
-
-go build -trimpath -ldflags $BaseLdflags -o (Join-Path $StageDir "lanparty-agent.exe") ./cmd/agent
-if ($LASTEXITCODE -ne 0) { throw "build lanparty-agent.exe failed" }
-
-go build -tags production -trimpath -ldflags "-H=windowsgui $BaseLdflags" -o (Join-Path $StageDir "lanparty-gui.exe") ./cmd/gui
-if ($LASTEXITCODE -ne 0) { throw "build lanparty-gui.exe failed" }
-
-# Clean up generated .syso from source tree after compiling
-Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $RepoRoot "cmd\gui\rsrc_windows_amd64.syso")
 
 Copy-Item $WintunDllSrc (Join-Path $StageDir "wintun.dll") -Force
 Copy-Item $WintunLicSrc (Join-Path $StageDir "WINTUN-LICENSE.txt") -Force
