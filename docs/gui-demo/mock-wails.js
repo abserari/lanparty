@@ -372,6 +372,7 @@
       in_voice: voiceSnap.connected,
       voice_channel: voiceSnap.channel_title || '房间 #8848 语音',
       active_transfers: transfers.filter((t) => t.state === 'transferring').length,
+      tray_available: true,
     });
   };
 
@@ -435,6 +436,13 @@
         ForceQuit: async () => {
           emit('agent:log', '[preview] 在线预览模式不会退出浏览器窗口');
         },
+        TrayAvailable: async () => true,
+        SetCloseToTray: async () => {},
+        HideToTray: async () => {
+          emit('agent:log', '[preview] 在真实桌面端中，窗口会隐藏到系统托盘继续后台挂机');
+          return true;
+        },
+        ShowWindow: async () => {},
         MinimiseWindow: async () => {},
         ExportDiagnostics: async () => 'LANParty Diagnostics Preview OK (IPv6 4-over-6 + Cone NAT)',
         PingMember: async (peerID) => {

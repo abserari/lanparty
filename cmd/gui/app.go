@@ -50,6 +50,8 @@ type App struct {
 	status         SessionStatus
 	lastNetCheck   *NetworkResult
 	lastNetCheckAt time.Time
+	tray           *trayController
+	closeToTray    bool
 	forceQuit      bool
 }
 
@@ -184,6 +186,7 @@ type ExitEvent struct {
 func NewApp() *App {
 	return &App{
 		voice: newVoiceSession(),
+		tray:  newTrayController(),
 	}
 }
 
@@ -195,19 +198,138 @@ func (a *App) startup(ctx context.Context) {
 		wailsruntime.OnFileDrop(ctx, func(x, y int, paths []string) {
 			a.handleNativeFileDrop(x, y, paths)
 		})
+		if a.tray != nil {
+			avail := a.tray.start(trayCallbacks{
+				OnShow:       a.ShowWindow,
+				OnCopyInvite: a.copyInviteFromTray,
+				OnToggleMute: a.toggleVoiceMuteFromTray,
+				OnToggleDeaf: a.toggleVoiceDeafenFromTray,
+				OnQuit:       a.ForceQuit,
+			}, a.currentTrayState())
+			a.emit("app:tray-state", map[string]bool{"available": avail})
+		}
 	}
+}
+
+func (a *App) currentTrayState() trayState {
+	a.mu.Lock()
+	st := trayState{
+		InRoom:      a.status.Running,
+		RoomCode:    a.status.RoomCode,
+		Role:        a.status.Role,
+		InviteCode:  a.status.InviteCode,
+		MemberCount: len(a.roster),
+	}
+	a.mu.Unlock()
+	if a.voice != nil {
+		st.InVoice, st.VoiceChannel, st.Muted, st.Deafened = a.voice.trayInfo()
+	}
+	return st
+}
+
+func (a *App) syncTray() {
+	if a.tray == nil {
+		return
+	}
+	a.tray.update(a.currentTrayState())
+}
+
+func (a *App) copyInviteFromTray() {
+	a.mu.Lock()
+	ctx := a.ctx
+	code := strings.TrimSpace(a.status.InviteCode)
+	a.mu.Unlock()
+	if ctx == nil || code == "" {
+		return
+	}
+	if err := wailsruntime.ClipboardSetText(ctx, code); err == nil {
+		a.emit("agent:log", LogEvent{Tag: "info", Message: "已从系统托盘复制房间邀请口令"})
+	}
+}
+
+func (a *App) toggleVoiceMuteFromTray() {
+	if a.voice == nil {
+		return
+	}
+	inVoice, _, muted, _ := a.voice.trayInfo()
+	if !inVoice {
+		return
+	}
+	a.SetVoiceMuted(!muted)
+}
+
+func (a *App) toggleVoiceDeafenFromTray() {
+	if a.voice == nil {
+		return
+	}
+	inVoice, _, _, deafened := a.voice.trayInfo()
+	if !inVoice {
+		return
+	}
+	a.SetVoiceDeafened(!deafened)
+}
+
+// TrayAvailable reports whether the native system tray icon is active on this desktop.
+func (a *App) TrayAvailable() bool {
+	return a.tray != nil && a.tray.availableNow()
+}
+
+// SetCloseToTray configures whether clicking the window close button directly hides to tray.
+func (a *App) SetCloseToTray(enabled bool) {
+	a.mu.Lock()
+	a.closeToTray = enabled
+	a.mu.Unlock()
+}
+
+// ShowWindow restores the main window from the system tray or taskbar and brings it to front.
+func (a *App) ShowWindow() {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx != nil {
+		wailsruntime.WindowShow(ctx)
+		wailsruntime.WindowUnminimise(ctx)
+		activatePlatformWindow()
+	}
+}
+
+// HideToTray hides the main window into the system tray when available, or safely
+// falls back to regular taskbar minimization if no tray daemon is running.
+func (a *App) HideToTray() bool {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if a.TrayAvailable() {
+		if ctx != nil {
+			wailsruntime.WindowHide(ctx)
+		}
+		return true
+	}
+	if ctx != nil {
+		wailsruntime.WindowMinimise(ctx)
+	}
+	return false
 }
 
 func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 	a.mu.Lock()
 	running := a.status.Running
 	force := a.forceQuit
+	closeToTray := a.closeToTray
 	roomCode := a.status.RoomCode
 	role := a.status.Role
 	a.mu.Unlock()
 
 	if force {
 		return false
+	}
+
+	trayOK := a.TrayAvailable()
+	if closeToTray && trayOK {
+		if ctx != nil {
+			wailsruntime.WindowHide(ctx)
+		}
+		return true
 	}
 
 	var inVoice bool
@@ -228,6 +350,7 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 			"in_voice":         inVoice,
 			"voice_channel":    voiceChan,
 			"active_transfers": activeTransfers,
+			"tray_available":   trayOK,
 		})
 	}
 	return true
@@ -249,12 +372,18 @@ func (a *App) ForceQuit() {
 	a.mu.Unlock()
 	_ = a.LeaveVoiceChannel()
 	a.StopAgent()
+	if a.tray != nil {
+		a.tray.stop()
+	}
 	if ctx != nil {
 		wailsruntime.Quit(ctx)
 	}
 }
 
 func (a *App) shutdown(context.Context) {
+	if a.tray != nil {
+		a.tray.stop()
+	}
 	_ = a.LeaveVoiceChannel()
 	if a.voice != nil {
 		a.voice.closeBridge()
@@ -1058,6 +1187,9 @@ func measurementResult(m netstack.UDPMeasurement) MeasurementResult {
 }
 
 func (a *App) emit(event string, data any) {
+	if event == "agent:state" || event == "agent:members" || event == "voice:state" {
+		a.syncTray()
+	}
 	a.mu.Lock()
 	ctx := a.ctx
 	a.mu.Unlock()
