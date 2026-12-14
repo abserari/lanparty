@@ -1798,3 +1798,89 @@ func TestVoiceEnginePromotionRotatesBeyondMinEpochAndResetsOnRejoin(t *testing.T
 		t.Fatalf("Host engine should not self-recover during remote VoiceReasonHostDegraded")
 	}
 }
+
+func TestVoiceEngineEchoesVPSReturnRoutabilityChallenge(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		sentPkts [][]byte
+	)
+	eng, err := NewEngine(Config{
+		LocalPeerID:  42,
+		SessionToken: 9999,
+		SendVPS: func(pkt []byte) error {
+			mu.Lock()
+			sentPkts = append(sentPkts, append([]byte(nil), pkt...))
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	eng.ApplyJoined(protocol.VoiceJoinedResponse{
+		ChannelID:  "lobby:test",
+		PeerID:     42,
+		RelayToken: 9999,
+		Route: protocol.VoiceRouteUpdate{
+			ChannelID:      "lobby:test",
+			VPSChannelID:   55,
+			ActiveHub:      protocol.VoiceHubVPS,
+			KeyCoordinator: 42,
+		},
+	})
+
+	mu.Lock()
+	if len(sentPkts) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 initial VPS VoicePing, got %d", len(sentPkts))
+	}
+	ping1, err := protocol.DecodeVoicePingFrame(sentPkts[0])
+	mu.Unlock()
+	if err != nil || ping1.IsPong || ping1.Challenge != 0 {
+		t.Fatalf("unexpected initial ping: %+v err=%v", ping1, err)
+	}
+
+	// Simulate VPS SFU replying with a return-routability Challenge cookie.
+	const wantChallenge = uint64(0x1122334455667788)
+	pong1 := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+		IsPong:       true,
+		ChannelID:    55,
+		SenderPeerID: 42,
+		Nonce:        ping1.Nonce,
+		Timestamp:    ping1.Timestamp,
+		Challenge:    wantChallenge,
+	})
+	eng.HandleInboundUDP(protocol.PacketVoicePong, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51820}, pong1)
+
+	mu.Lock()
+	if len(sentPkts) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected immediate challenge-echo VoicePing, got %d packets", len(sentPkts))
+	}
+	ping2, err := protocol.DecodeVoicePingFrame(sentPkts[1])
+	mu.Unlock()
+	if err != nil || ping2.IsPong || ping2.Challenge != wantChallenge {
+		t.Fatalf("expected echoed challenge %#x, got %+v err=%v", wantChallenge, ping2, err)
+	}
+
+	// Even if a buggy server sends another non-zero challenge on the reply pong,
+	// VoiceEngine must NOT enter an immediate ping bounce loop.
+	pong2 := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+		IsPong:       true,
+		ChannelID:    55,
+		SenderPeerID: 42,
+		Nonce:        ping2.Nonce,
+		Timestamp:    ping2.Timestamp,
+		Challenge:    0x9999,
+	})
+	eng.HandleInboundUDP(protocol.PacketVoicePong, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51820}, pong2)
+
+	mu.Lock()
+	countAfter := len(sentPkts)
+	mu.Unlock()
+	if countAfter != 2 {
+		t.Fatalf("expected no immediate bounce ping on challenge-reply pong, got %d packets", countAfter)
+	}
+}

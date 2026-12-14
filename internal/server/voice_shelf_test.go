@@ -277,7 +277,7 @@ func TestRelayVPSVoiceSFUFanOutPingAndAntiSpoof(t *testing.T) {
 	}
 	defer sockC.Close()
 
-	// 1. All 3 peers send VoicePing -> verify VoicePong replies and address learning.
+	// 1. All 3 peers complete VoicePing return-routability handshake -> verify challenge & address learning.
 	for _, tc := range []struct {
 		sock  *net.UDPConn
 		peer  uint64
@@ -288,29 +288,9 @@ func TestRelayVPSVoiceSFUFanOutPingAndAntiSpoof(t *testing.T) {
 		{sockB, peerB, tokB, 222},
 		{sockC, peerC, tokC, 333},
 	} {
-		ping := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
-			IsPong:       false,
-			SessionToken: tc.tok,
-			ChannelID:    chanID,
-			SenderPeerID: 777777, // spoofed on ping
-			Nonce:        tc.nonce,
-			Timestamp:    123456789,
-		})
-		if _, err := tc.sock.WriteToUDP(ping, relayAddr); err != nil {
-			t.Fatal(err)
-		}
-		buf := make([]byte, 256)
-		_ = tc.sock.SetReadDeadline(time.Now().Add(2 * time.Second))
-		n, _, err := tc.sock.ReadFromUDP(buf)
-		if err != nil {
-			t.Fatalf("peer %d waiting for VoicePong: %v", tc.peer, err)
-		}
-		pong, err := protocol.DecodeVoicePingFrame(buf[:n])
-		if err != nil {
-			t.Fatalf("decode VoicePong: %v", err)
-		}
-		if !pong.IsPong || pong.ChannelID != chanID || pong.SenderPeerID != tc.peer || pong.Nonce != tc.nonce || pong.Timestamp != 123456789 {
-			t.Fatalf("unexpected VoicePong for peer %d: %+v", tc.peer, pong)
+		pong := completeVoiceUDPHandshake(t, tc.sock, relayAddr, tc.tok, chanID, 777777, tc.nonce, 123456789)
+		if !pong.IsPong || pong.ChannelID != chanID || pong.SenderPeerID != tc.peer || pong.Nonce != tc.nonce+1 || pong.Timestamp != 123456789 {
+			t.Fatalf("unexpected verified VoicePong for peer %d: %+v", tc.peer, pong)
 		}
 	}
 
@@ -544,18 +524,7 @@ func TestRoomVoiceHostSFUAndHostDisconnectResilience(t *testing.T) {
 		{udpA, guestAVoice.RelayToken, guestAVoice.PeerID},
 		{udpB, guestBVoice.RelayToken, guestBVoice.PeerID},
 	} {
-		ping := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
-			SessionToken: tc.tok,
-			ChannelID:    failoverRoute.VPSChannelID,
-			SenderPeerID: tc.peer,
-			Nonce:        99,
-		})
-		_, _ = tc.sock.WriteToUDP(ping, relayUDP)
-		buf := make([]byte, 128)
-		_ = tc.sock.SetReadDeadline(time.Now().Add(2 * time.Second))
-		if _, _, err := tc.sock.ReadFromUDP(buf); err != nil {
-			t.Fatalf("surviving voice peer %d failed VoicePing after room close: %v", tc.peer, err)
-		}
+		_ = completeVoiceUDPHandshake(t, tc.sock, relayUDP, tc.tok, failoverRoute.VPSChannelID, tc.peer, 99, 0)
 	}
 
 	voicePayload := []byte("still-talking-after-host-left")
@@ -1722,7 +1691,7 @@ func TestStatsVoiceAndShelfTelemetryAndVoiceLimitsConfig(t *testing.T) {
 	cfg.UDPAddr = "127.0.0.1:0"
 	cfg.GroupSecret = "stats-voice-secret"
 	cfg.VoiceMaxMembers = 2
-	cfg.VoiceMaxPPS = 2
+	cfg.VoiceMaxPPS = 4
 	cfg.VoiceMaxBytesPerSec = 4096
 
 	srv := New(cfg)
@@ -1774,7 +1743,7 @@ func TestStatsVoiceAndShelfTelemetryAndVoiceLimitsConfig(t *testing.T) {
 		t.Fatalf("expected channel_full with VoiceMaxMembers=2, got %+v", fullErr)
 	}
 
-	// Send UDP voice packets over VPS SFU and burst past VoiceMaxPPS=2 to trigger rate-limit drops.
+	// Send UDP voice packets over VPS SFU and burst past VoiceMaxPPS=4 to trigger rate-limit drops.
 	relayUDP, err := net.ResolveUDPAddr("udp4", udpAddr)
 	if err != nil {
 		t.Fatal(err)
@@ -1798,15 +1767,7 @@ func TestStatsVoiceAndShelfTelemetryAndVoiceLimitsConfig(t *testing.T) {
 		{sock1, v1.RelayToken, v1.PeerID},
 		{sock2, v2.RelayToken, v2.PeerID},
 	} {
-		ping := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
-			SessionToken: tc.tok, ChannelID: v1.Route.VPSChannelID, SenderPeerID: tc.peer, Nonce: 7,
-		})
-		_, _ = tc.sock.WriteToUDP(ping, relayUDP)
-		buf := make([]byte, 128)
-		_ = tc.sock.SetReadDeadline(time.Now().Add(2 * time.Second))
-		if _, _, err := tc.sock.ReadFromUDP(buf); err != nil {
-			t.Fatalf("voice ping failed: %v", err)
-		}
+		_ = completeVoiceUDPHandshake(t, tc.sock, relayUDP, tc.tok, v1.Route.VPSChannelID, tc.peer, 7, 0)
 	}
 
 	// Send 8 voice frames back-to-back with VoiceMaxPPS=2 -> at least 2 forwarded and >= 1 dropped.
@@ -2066,5 +2027,321 @@ func TestJoinRoomTrimsRoomCodeAndResumeDetachesVoice(t *testing.T) {
 	}
 	if promotedRoute.MinEpoch < 1 {
 		t.Fatalf("expected MinEpoch >= 1 after coordinator handoff, got %+v", promotedRoute)
+	}
+}
+
+func completeVoiceUDPHandshake(t *testing.T, sock *net.UDPConn, relayAddr *net.UDPAddr, token, chanID, senderPeerID, nonce uint64, ts int64) protocol.VoicePingFrame {
+	t.Helper()
+	ping1 := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+		IsPong:       false,
+		SessionToken: token,
+		ChannelID:    chanID,
+		SenderPeerID: senderPeerID,
+		Nonce:        nonce,
+		Timestamp:    ts,
+	})
+	if _, err := sock.WriteToUDP(ping1, relayAddr); err != nil {
+		t.Fatalf("write initial VoicePing: %v", err)
+	}
+	buf := make([]byte, 256)
+	_ = sock.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := sock.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("waiting for challenge VoicePong: %v", err)
+	}
+	pong1, err := protocol.DecodeVoicePingFrame(buf[:n])
+	if err != nil {
+		t.Fatalf("decode challenge VoicePong: %v", err)
+	}
+	if !pong1.IsPong || pong1.Challenge == 0 {
+		t.Fatalf("expected non-zero return-routability challenge in initial VoicePong, got %+v", pong1)
+	}
+
+	ping2 := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+		IsPong:       false,
+		SessionToken: token,
+		ChannelID:    chanID,
+		SenderPeerID: senderPeerID,
+		Nonce:        nonce + 1,
+		Timestamp:    ts,
+		Challenge:    pong1.Challenge,
+	})
+	if _, err := sock.WriteToUDP(ping2, relayAddr); err != nil {
+		t.Fatalf("write challenge-echo VoicePing: %v", err)
+	}
+	_ = sock.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err = sock.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("waiting for verified VoicePong: %v", err)
+	}
+	pong2, err := protocol.DecodeVoicePingFrame(buf[:n])
+	if err != nil {
+		t.Fatalf("decode verified VoicePong: %v", err)
+	}
+	if !pong2.IsPong || pong2.Challenge != 0 {
+		t.Fatalf("expected Challenge==0 once return-routability verified, got %+v", pong2)
+	}
+	return pong2
+}
+
+func TestRelayAndHubRoomIDIsolation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	relay := NewRelayServer("127.0.0.1:0")
+	conn, err := relay.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = relay.Serve(ctx, conn) }()
+	relayAddr, err := net.ResolveUDPAddr("udp4", relay.BoundAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register two peers under the SAME roomCode "reuse" but DIFFERENT RoomIDs (1 vs 2).
+	const (
+		peerOld = uint64(5001)
+		tokOld  = uint64(8001)
+		peerNew = uint64(5002)
+		tokNew  = uint64(8002)
+	)
+	relay.RegisterSessionInRoom("reuse", 1, peerOld, tokOld)
+	relay.RegisterSessionInRoom("reuse", 2, peerNew, tokNew)
+
+	sockOld, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockOld.Close()
+	sockNew, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockNew.Close()
+
+	// Both register their reflexive UDP endpoints with the relay.
+	_, _ = sockOld.WriteToUDP(protocol.EncodeRelayFrame(protocol.RelayFrame{SessionToken: tokOld}), relayAddr)
+	_, _ = sockNew.WriteToUDP(protocol.EncodeRelayFrame(protocol.RelayFrame{SessionToken: tokNew}), relayAddr)
+	time.Sleep(30 * time.Millisecond)
+
+	// Old room peer attempts to forward a packet to new room peer -> MUST be blocked by RoomID mismatch!
+	_, _ = sockOld.WriteToUDP(protocol.EncodeRelayFrame(protocol.RelayFrame{
+		SessionToken: tokOld,
+		TargetPeerID: peerNew,
+		Payload:      []byte("cross-room-injection"),
+	}), relayAddr)
+
+	buf := make([]byte, 256)
+	_ = sockNew.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	if n, _, err := sockNew.ReadFromUDP(buf); err == nil && n > 0 {
+		t.Fatalf("peer in RoomID=2 unexpectedly received %d bytes from peer in RoomID=1!", n)
+	}
+	if relay.ForwardedPackets() != 0 {
+		t.Fatalf("expected 0 forwarded cross-RoomID packets, got %d", relay.ForwardedPackets())
+	}
+
+	// Verify signalingHub RoomID isolation across hostOfRoom / membersOfRoom / memberInRoomID.
+	hub := newSignalingHub()
+	clOld := &wsClient{roomCode: "reuse", roomID: 1, peerID: peerOld}
+	clNew := &wsClient{roomCode: "reuse", roomID: 2, peerID: peerNew}
+	hub.register("reuse", 1, peerOld, protocol.RoleGuest, clOld)
+	hub.register("reuse", 2, peerNew, protocol.RoleHost, clNew)
+
+	if got := hub.hostOfRoom("reuse", 1); got != nil {
+		t.Fatalf("expected nil host for superseded RoomID=1, got %v", got)
+	}
+	if got := hub.hostOfRoom("reuse", 2); got != clNew {
+		t.Fatalf("expected clNew as host for RoomID=2, got %v", got)
+	}
+	if got := hub.memberInRoomID("reuse", 2, peerOld); got != nil {
+		t.Fatalf("expected peerOld (RoomID=1) invisible in RoomID=2, got %v", got)
+	}
+	if got := hub.membersOfRoom("reuse", 2, 0); len(got) != 1 || got[0] != clNew {
+		t.Fatalf("expected only clNew in RoomID=2 members, got %d", len(got))
+	}
+}
+
+func TestVPSVoiceSFUReturnRoutabilityAndPerIPFanOutCap(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	relay := NewRelayServer("127.0.0.1:0")
+	conn, err := relay.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = relay.Serve(ctx, conn) }()
+	relayAddr, err := net.ResolveUDPAddr("udp4", relay.BoundAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const chanID = uint64(777)
+	// Create 1 sender + 6 receivers all on 127.0.0.1 (different ports).
+	const totalPeers = 7
+	socks := make([]*net.UDPConn, totalPeers)
+	for i := 0; i < totalPeers; i++ {
+		s, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		socks[i] = s
+		relay.RegisterVoiceSession(chanID, uint64(100+i), uint64(200+i))
+	}
+
+	// 1. Unverified peer 0 sends VoiceData directly without completing return-routability challenge,
+	//    and peer 1 only sends initial VoicePing without echoing challenge -> ZERO packets forwarded!
+	_, _ = socks[1].WriteToUDP(protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+		SessionToken: 201, ChannelID: chanID, SenderPeerID: 101, Nonce: 1,
+	}), relayAddr)
+	buf := make([]byte, 256)
+	_ = socks[1].SetReadDeadline(time.Now().Add(time.Second))
+	n, _, err := socks[1].ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("peer 1 waiting for challenge: %v", err)
+	}
+	chalPong, err := protocol.DecodeVoicePingFrame(buf[:n])
+	if err != nil || chalPong.Challenge == 0 {
+		t.Fatalf("expected challenge pong, got %+v err=%v", chalPong, err)
+	}
+
+	// Send wrong challenge from peer 1 -> must NOT verify.
+	_, _ = socks[1].WriteToUDP(protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+		SessionToken: 201, ChannelID: chanID, SenderPeerID: 101, Nonce: 2, Challenge: chalPong.Challenge ^ 0xFF,
+	}), relayAddr)
+	_ = socks[1].SetReadDeadline(time.Now().Add(time.Second))
+	n, _, err = socks[1].ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("peer 1 waiting for retry challenge: %v", err)
+	}
+	retryPong, _ := protocol.DecodeVoicePingFrame(buf[:n])
+	if retryPong.Challenge == 0 {
+		t.Fatalf("wrong challenge unexpectedly verified peer 1!")
+	}
+
+	// Unverified sender 0 tries to fan out VoiceData -> dropped!
+	_, _ = socks[0].WriteToUDP(protocol.EncodeVoiceFrame(protocol.VoiceFrame{
+		SessionToken: 200, ChannelID: chanID, SenderPeerID: 100, Epoch: 1, Seq: 1, Payload: []byte("unverified"),
+	}), relayAddr)
+	time.Sleep(60 * time.Millisecond)
+	if got := relay.VoiceForwardedPackets(); got != 0 {
+		t.Fatalf("expected 0 forwarded packets from unverified sender, got %d", got)
+	}
+
+	// 2. Verify all 7 peers properly via challenge-response.
+	for i := 0; i < totalPeers; i++ {
+		_ = completeVoiceUDPHandshake(t, socks[i], relayAddr, uint64(200+i), chanID, uint64(100+i), uint64(10+i*10), 0)
+	}
+
+	// 3. Verified sender 0 sends 1 voice packet -> per-IP fan-out cap (maxVoiceTargetsPerIP = 4)
+	//    must cap deliveries to at most 4 receivers on 127.0.0.1 instead of all 6!
+	_, _ = socks[0].WriteToUDP(protocol.EncodeVoiceFrame(protocol.VoiceFrame{
+		SessionToken: 200, ChannelID: chanID, SenderPeerID: 100, Epoch: 1, Seq: 2, Payload: []byte("capped-fanout"),
+	}), relayAddr)
+
+	received := 0
+	for i := 1; i < totalPeers; i++ {
+		_ = socks[i].SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		if n, _, err := socks[i].ReadFromUDP(buf); err == nil && n > 0 {
+			received++
+		}
+	}
+	if received != maxVoiceTargetsPerIP {
+		t.Fatalf("expected per-IP fan-out capped at %d targets on 127.0.0.1, got %d", maxVoiceTargetsPerIP, received)
+	}
+}
+
+func TestExplicitVoiceLeaveRevokesSurvivalTokenAndEndpointHardening(t *testing.T) {
+	// 1. validateEndpoints rejects unspecified, multicast, and 4-in-6 addresses.
+	badEndpoints := []protocol.Endpoints{
+		{V4: "0.0.0.0:51820"},
+		{V4: "224.0.0.1:51820"},
+		{V6: "[::]:51820"},
+		{V6: "[ff02::1]:51820"},
+		{V6: "[::ffff:1.2.3.4]:51820"},
+		{LAN: "0.0.0.0:51820"},
+	}
+	for _, ep := range badEndpoints {
+		epCopy := ep
+		if err := validateEndpoints(&epCopy); err == nil {
+			t.Fatalf("expected validateEndpoints to reject %+v", ep)
+		}
+	}
+
+	// 2. Explicit MsgVoiceLeave revokes survival token on password-protected surviving channel,
+	//    and onShortcutRequest enforces per-client cooldown.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.ReconnectGrace = 0
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostWS := dialTestWS(t, httpAddr)
+	defer hostWS.Close()
+	sendEnvelope(t, hostWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "surv-revoke", RoomPass: "pw123", Role: protocol.RoleHost, PlayerName: "Host", WGPubKey: "sr-h",
+	})
+	_ = readUntilType(t, hostWS, protocol.MsgRoomJoined)
+
+	g1WS := dialTestWS(t, httpAddr)
+	defer g1WS.Close()
+	sendEnvelope(t, g1WS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "surv-revoke", RoomPass: "pw123", Role: protocol.RoleGuest, PlayerName: "G1", WGPubKey: "sr-g1",
+	})
+	_ = readUntilType(t, g1WS, protocol.MsgRoomJoined)
+
+	g2WS := dialTestWS(t, httpAddr)
+	defer g2WS.Close()
+	sendEnvelope(t, g2WS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "surv-revoke", RoomPass: "pw123", Role: protocol.RoleGuest, PlayerName: "G2", WGPubKey: "sr-g2",
+	})
+	g2Joined, _ := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, g2WS, protocol.MsgRoomJoined))
+
+	// Test shortcut request cooldown: first succeeds, immediate second is rate_limited.
+	sendEnvelope(t, g1WS, protocol.MsgShortcutRequest, protocol.ShortcutRequest{TargetPeerID: g2Joined.PeerID})
+	_ = readUntilType(t, g1WS, protocol.MsgShortcutSync)
+	sendEnvelope(t, g1WS, protocol.MsgShortcutRequest, protocol.ShortcutRequest{TargetPeerID: g2Joined.PeerID})
+	scErr, _ := protocol.UnmarshalPayload[protocol.ErrorPayload](readUntilType(t, g1WS, protocol.MsgError))
+	if scErr.Code != "rate_limited" {
+		t.Fatalf("expected rate_limited on immediate duplicate shortcut request, got %+v", scErr)
+	}
+
+	// Both guests join voice channel; G1 explicitly leaves voice -> G1's survival token is revoked.
+	sendEnvelope(t, g1WS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "surv-revoke", PlayerName: "G1", VoicePubKey: "g1-vpk",
+	})
+	g1Voice, _ := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, g1WS, protocol.MsgVoiceJoined))
+	sendEnvelope(t, g2WS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "surv-revoke", PlayerName: "G2", VoicePubKey: "g2-vpk",
+	})
+	_ = readUntilType(t, g2WS, protocol.MsgVoiceJoined)
+
+	sendEnvelope(t, g1WS, protocol.MsgVoiceLeave, protocol.VoiceLeaveRequest{ChannelID: "surv-revoke"})
+	_ = readUntilType(t, g2WS, protocol.MsgVoiceRoster)
+
+	// Host closes the game room (G2 keeps voice channel surviving).
+	sendEnvelope(t, hostWS, protocol.MsgLeaveRoom, struct{}{})
+	_ = readUntilType(t, g1WS, protocol.MsgPeerLeft)
+
+	// G1 tries to re-enter surviving passworded voice channel with revoked SurvivalToken -> rejected!
+	standaloneG1 := dialTestWS(t, httpAddr)
+	defer standaloneG1.Close()
+	sendEnvelope(t, standaloneG1, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID:     "surv-revoke",
+		SurvivalToken: g1Voice.SurvivalToken,
+		PlayerName:    "G1",
+		VoicePubKey:   "g1-vpk",
+	})
+	errResp, _ := protocol.UnmarshalPayload[protocol.ErrorPayload](readUntilType(t, standaloneG1, protocol.MsgError))
+	if errResp.Code != "invalid_password" {
+		t.Fatalf("expected revoked survival token to fail with invalid_password, got %+v", errResp)
 	}
 }

@@ -34,6 +34,7 @@ type RelaySession struct {
 	PeerID       uint64
 	SessionToken uint64
 	RoomCode     string
+	RoomID       uint64
 	Addr         *net.UDPAddr
 	path         udpPacketPath
 	writeOOB     []byte
@@ -45,6 +46,8 @@ type RelaySession struct {
 
 // voiceSession tracks an authorized peer in a VPS voice SFU channel with an
 // independent rate-limit bucket so bulk relay throttling never degrades voice.
+// Addr is only populated after the peer completes a UDP return-routability
+// challenge-response via VoicePing/VoicePong, preventing spoofed-IP reflection.
 type voiceSession struct {
 	PeerID       uint64
 	SessionToken uint64
@@ -52,6 +55,12 @@ type voiceSession struct {
 	Addr         *net.UDPAddr
 	path         udpPacketPath
 	writeOOB     []byte
+
+	pendingAddr      *net.UDPAddr
+	pendingPath      udpPacketPath
+	pendingOOB       []byte
+	pendingChallenge uint64
+	pendingAt        time.Time
 
 	lastRefill time.Time
 	pktTokens  float64
@@ -61,6 +70,22 @@ type voiceSession struct {
 type voiceTarget struct {
 	addr *net.UDPAddr
 	oob  []byte
+}
+
+func sameRelayUDPAddr(a, b *net.UDPAddr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Port == b.Port && a.IP.Equal(b.IP)
+}
+
+func cloneRelayUDPAddr(a *net.UDPAddr) *net.UDPAddr {
+	if a == nil {
+		return nil
+	}
+	ip := make(net.IP, len(a.IP))
+	copy(ip, a.IP)
+	return &net.UDPAddr{IP: ip, Port: a.Port, Zone: a.Zone}
 }
 
 type udpPacketPath struct {
@@ -106,12 +131,13 @@ type RelayServer struct {
 	byPeerID       map[uint64]*RelaySession
 	byRoom         map[string]map[uint64]*RelaySession
 
-	voiceMaxPPS     int
-	voiceMaxBPS     int
-	voiceByToken    map[uint64]*voiceSession
-	voiceByPeer     map[uint64]*voiceSession
-	voiceChannels   map[uint64]map[uint64]*voiceSession
-	voiceChanEgress map[uint64]*echoBucket // per-channel outbound egress byte limiter
+	voiceMaxPPS       int
+	voiceMaxBPS       int
+	voiceByToken      map[uint64]*voiceSession
+	voiceByPeer       map[uint64]*voiceSession
+	voiceChannels     map[uint64]map[uint64]*voiceSession
+	voiceChanEgress   map[uint64]*echoBucket // per-channel outbound egress byte limiter
+	voiceGlobalEgress echoBucket             // global SFU outbound egress byte limiter
 
 	echoMu           sync.Mutex
 	echoPerIPRate    int
@@ -125,7 +151,10 @@ const (
 	maxEchoIPBuckets       = 4096
 	echoPruneMinInterval   = 5 * time.Second
 	maxVoiceUDPPacketBytes = protocol.VoiceHeaderSize + 1500
-	voiceChannelEgressBPS  = 2 * 1024 * 1024 // 2 MiB/s per voice channel egress cap
+	voiceChannelEgressBPS  = 2 * 1024 * 1024  // 2 MiB/s per voice channel egress cap
+	voiceGlobalEgressBPS   = 16 * 1024 * 1024 // 16 MiB/s global SFU egress cap across all channels
+	voiceChallengeTTL      = 10 * time.Second
+	maxVoiceTargetsPerIP   = 4 // allow multiple real players behind one NAT while bounding per-IP fan-out
 )
 
 // NewRelayServer constructs a UDP relay & address reflection service.
@@ -334,27 +363,41 @@ func (r *RelayServer) removeSessionLocked(sess *RelaySession) {
 
 // RegisterSession authorizes a room member to use the UDP relay.
 func (r *RelayServer) RegisterSession(roomCode string, peerID, token uint64) {
+	r.RegisterSessionInRoom(roomCode, 0, peerID, token)
+}
+
+// RegisterSessionInRoom authorizes a room member bound to a monotonic RoomID so
+// sessions from a closed room can never forward traffic to a reused roomCode.
+func (r *RelayServer) RegisterSessionInRoom(roomCode string, roomID, peerID, token uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.addSessionLocked(&RelaySession{
 		PeerID:       peerID,
 		SessionToken: token,
 		RoomCode:     roomCode,
+		RoomID:       roomID,
 	})
 }
 
 // EnsureSession registers a relay session only if not already present,
 // preserving the peer's existing reflexive UDP address across signaling reconnects.
 func (r *RelayServer) EnsureSession(roomCode string, peerID, token uint64) {
+	r.EnsureSessionInRoom(roomCode, 0, peerID, token)
+}
+
+// EnsureSessionInRoom registers a RoomID-scoped relay session if not already present,
+// preserving the peer's existing reflexive UDP address across signaling reconnects.
+func (r *RelayServer) EnsureSessionInRoom(roomCode string, roomID, peerID, token uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if existing, ok := r.byPeerID[peerID]; ok && existing.SessionToken == token && existing.RoomCode == roomCode {
+	if existing, ok := r.byPeerID[peerID]; ok && existing.SessionToken == token && existing.RoomCode == roomCode && (roomID == 0 || existing.RoomID == roomID) {
 		return
 	}
 	r.addSessionLocked(&RelaySession{
 		PeerID:       peerID,
 		SessionToken: token,
 		RoomCode:     roomCode,
+		RoomID:       roomID,
 	})
 }
 
@@ -363,6 +406,16 @@ func (r *RelayServer) UnregisterSession(peerID uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.removeSessionLocked(r.byPeerID[peerID])
+}
+
+// UnregisterSessionInRoom revokes relay access for peerID only if it belongs to roomID
+// (or roomID == 0), preventing stale cleanup from evicting a newer session.
+func (r *RelayServer) UnregisterSessionInRoom(peerID, roomID uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if cur, ok := r.byPeerID[peerID]; ok && (roomID == 0 || cur.RoomID == roomID) {
+		r.removeSessionLocked(cur)
+	}
 }
 
 // UnregisterPeers revokes relay access only for the specified peer IDs, preventing
@@ -440,6 +493,7 @@ func (r *RelayServer) RegisterVoiceSession(channelID, peerID, token uint64) {
 		if existing.ChannelID == channelID && existing.SessionToken == token {
 			return
 		}
+		// Only inherit an address that already passed voice return-routability verification.
 		prevAddr = existing.Addr
 		prevPath = existing.path
 		prevOOB = existing.writeOOB
@@ -447,13 +501,6 @@ func (r *RelayServer) RegisterVoiceSession(channelID, peerID, token uint64) {
 	}
 	if oldTok, ok := r.voiceByToken[token]; ok {
 		r.removeVoiceSessionLocked(oldTok)
-	}
-	if prevAddr == nil {
-		if rs, ok := r.byPeerID[peerID]; ok && rs.Addr != nil {
-			prevAddr = rs.Addr
-			prevPath = rs.path
-			prevOOB = rs.writeOOB
-		}
 	}
 
 	sess := &voiceSession{
@@ -687,7 +734,8 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udp
 	target, targetOK := r.byPeerID[targetPeerID]
 	var targetAddr *net.UDPAddr
 	var targetOOB []byte
-	if targetOK && target.RoomCode == sender.RoomCode {
+	if targetOK && target.RoomCode == sender.RoomCode &&
+		(sender.RoomID == 0 || target.RoomID == 0 || target.RoomID == sender.RoomID) {
 		targetAddr = target.Addr
 		targetOOB = target.writeOOB
 	}
@@ -798,6 +846,32 @@ func (r *RelayServer) allowVoiceChannelEgressLocked(channelID uint64, egressByte
 	return true
 }
 
+func (r *RelayServer) allowVoiceGlobalEgressLocked(egressBytes int, now time.Time) bool {
+	if egressBytes <= 0 {
+		return true
+	}
+	burst := float64(voiceGlobalEgressBPS)
+	b := &r.voiceGlobalEgress
+	if b.lastRefill.IsZero() {
+		b.lastRefill = now
+		b.tokens = burst
+	} else {
+		elapsed := now.Sub(b.lastRefill).Seconds()
+		if elapsed > 0 {
+			b.tokens += elapsed * burst
+			if b.tokens > burst {
+				b.tokens = burst
+			}
+			b.lastRefill = now
+		}
+	}
+	if b.tokens < float64(egressBytes) {
+		return false
+	}
+	b.tokens -= float64(egressBytes)
+	return true
+}
+
 func (r *RelayServer) handleVoicePing(conn *net.UDPConn, src *net.UDPAddr, path udpPacketPath, pkt []byte) {
 	frame, err := protocol.DecodeVoicePingFrame(pkt)
 	if err != nil || frame.IsPong {
@@ -816,15 +890,53 @@ func (r *RelayServer) handleVoicePing(conn *net.UDPConn, src *net.UDPAddr, path 
 		r.voiceDroppedRateLimit.Add(1)
 		return
 	}
-	pathChanged := !sameUDPPath(sess.path, path) || sess.Addr == nil || !sess.Addr.IP.Equal(src.IP)
-	sess.Addr = src
-	if pathChanged {
+
+	var (
+		replyChallenge uint64
+		oob            []byte
+	)
+	switch {
+	case sameRelayUDPAddr(sess.Addr, src):
+		// Already return-routable at this exact IP:port; refresh kernel path OOB if needed.
+		if !sameUDPPath(sess.path, path) {
+			sess.path = path
+			sess.writeOOB = udpPathControlMessage(src, path)
+		}
+		oob = sess.writeOOB
+
+	case sess.pendingChallenge != 0 &&
+		frame.Challenge == sess.pendingChallenge &&
+		sameRelayUDPAddr(sess.pendingAddr, src) &&
+		now.Sub(sess.pendingAt) <= voiceChallengeTTL:
+		// Return-routability verified: peer echoed the server challenge sent to src.
+		sess.Addr = cloneRelayUDPAddr(src)
 		sess.path = path
 		sess.writeOOB = udpPathControlMessage(src, path)
+		sess.pendingAddr = nil
+		sess.pendingPath = udpPacketPath{}
+		sess.pendingOOB = nil
+		sess.pendingChallenge = 0
+		sess.pendingAt = time.Time{}
+		oob = sess.writeOOB
+
+	default:
+		// New or migrated UDP source address: issue a return-routability challenge
+		// without promoting sess.Addr yet so spoofed IPs receive zero SFU fan-out.
+		if sess.pendingChallenge == 0 || !sameRelayUDPAddr(sess.pendingAddr, src) || now.Sub(sess.pendingAt) > voiceChallengeTTL {
+			sess.pendingAddr = cloneRelayUDPAddr(src)
+			sess.pendingPath = path
+			sess.pendingOOB = udpPathControlMessage(src, path)
+			sess.pendingChallenge = randomUint64()
+			sess.pendingAt = now
+		} else if !sameUDPPath(sess.pendingPath, path) {
+			sess.pendingPath = path
+			sess.pendingOOB = udpPathControlMessage(src, path)
+		}
+		replyChallenge = sess.pendingChallenge
+		oob = sess.pendingOOB
 	}
 	peerID := sess.PeerID
 	chanID := sess.ChannelID
-	oob := sess.writeOOB
 	r.mu.Unlock()
 
 	pong := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
@@ -834,6 +946,7 @@ func (r *RelayServer) handleVoicePing(conn *net.UDPConn, src *net.UDPAddr, path 
 		SenderPeerID: peerID,
 		Nonce:        frame.Nonce,
 		Timestamp:    frame.Timestamp,
+		Challenge:    replyChallenge,
 	})
 	_, _ = writeUDPPacketOOB(conn, pong, src, oob)
 }
@@ -857,9 +970,12 @@ func (r *RelayServer) forwardVoice(conn *net.UDPConn, src *net.UDPAddr, path udp
 		return
 	}
 
-	pathChanged := !sameUDPPath(sender.path, path) || sender.Addr == nil || !sender.Addr.IP.Equal(src.IP)
-	sender.Addr = src
-	if pathChanged {
+	// Never bind sender.Addr or fan out voice datagrams from an unverified UDP source address.
+	if !sameRelayUDPAddr(sender.Addr, src) {
+		r.mu.Unlock()
+		return
+	}
+	if !sameUDPPath(sender.path, path) {
 		sender.path = path
 		sender.writeOOB = udpPathControlMessage(src, path)
 	}
@@ -881,15 +997,20 @@ func (r *RelayServer) forwardVoice(conn *net.UDPConn, src *net.UDPAddr, path udp
 			if pid == senderPeerID || peer.Addr == nil {
 				continue
 			}
-			// Deduplicate identical destination IP:port to prevent multi-token UDP amplification to a single victim.
+			// Deduplicate identical destination IP:port and bound fan-out per destination IP
+			// to prevent multi-session UDP amplification toward a single victim IP.
 			dup := false
+			sameIPCount := 0
 			for _, existing := range targets {
-				if existing.addr.Port == peer.Addr.Port && existing.addr.IP.Equal(peer.Addr.IP) {
-					dup = true
-					break
+				if existing.addr.IP.Equal(peer.Addr.IP) {
+					if existing.addr.Port == peer.Addr.Port {
+						dup = true
+						break
+					}
+					sameIPCount++
 				}
 			}
-			if dup {
+			if dup || sameIPCount >= maxVoiceTargetsPerIP {
 				continue
 			}
 			targets = append(targets, voiceTarget{
@@ -898,10 +1019,13 @@ func (r *RelayServer) forwardVoice(conn *net.UDPConn, src *net.UDPAddr, path udp
 			})
 		}
 	}
-	if len(targets) > 0 && !r.allowVoiceChannelEgressLocked(channelID, len(pkt)*len(targets), now) {
-		r.mu.Unlock()
-		r.voiceDroppedRateLimit.Add(1)
-		return
+	if len(targets) > 0 {
+		egressBytes := len(pkt) * len(targets)
+		if !r.allowVoiceChannelEgressLocked(channelID, egressBytes, now) || !r.allowVoiceGlobalEgressLocked(egressBytes, now) {
+			r.mu.Unlock()
+			r.voiceDroppedRateLimit.Add(1)
+			return
+		}
 	}
 	r.mu.Unlock()
 
