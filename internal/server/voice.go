@@ -138,6 +138,14 @@ func (ch *VoiceChannelState) electKeyCoordinatorLocked() uint64 {
 	if len(ch.Members) == 0 {
 		return 0
 	}
+	// Keep the active KeyCoordinator while they remain in the channel so a newly
+	// joining member with a lower random PeerID cannot hijack epoch 1 and cause
+	// an E2EE ErrEpochConflict split-brain with existing members.
+	if ch.KeyCoordinator != 0 {
+		if _, ok := ch.Members[ch.KeyCoordinator]; ok {
+			return ch.KeyCoordinator
+		}
+	}
 	if !ch.IsLobby && ch.HostOnline {
 		for _, entry := range ch.Members {
 			if entry.Member.IsHost {

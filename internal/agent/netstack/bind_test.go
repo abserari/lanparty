@@ -77,8 +77,11 @@ func TestMagicBindDirectIPv6PunchAndFallback(t *testing.T) {
 		upgraded <- evt
 	})
 
-	bindA.StartPunch(ctx, 202, []string{candForA}, 0)
-	bindB.StartPunch(ctx, 101, []string{candForB}, 0)
+	punchCtx, cancelPunch := context.WithCancel(ctx)
+	defer cancelPunch()
+
+	bindA.StartPunch(punchCtx, 202, []string{candForA}, 0)
+	bindB.StartPunch(punchCtx, 101, []string{candForB}, 0)
 
 	select {
 	case evt := <-upgraded:
@@ -94,7 +97,10 @@ func TestMagicBindDirectIPv6PunchAndFallback(t *testing.T) {
 	}
 
 	// Simulate direct path loss (peer B stops responding on direct UDP) -> immediate fallback to VPS Relay.
+	cancelPunch()
 	_ = muxB.Close()
+	// Allow muxA's read loop to drain any punch/pong datagram peer B already queued before Close.
+	time.Sleep(25 * time.Millisecond)
 	bindA.InvalidatePeerDirect(202)
 	if path := bindA.PeerPath(202); path == nil || path.Kind != PathRelay {
 		t.Fatalf("expected fallback to PathRelay after invalidation, got %+v", path)
