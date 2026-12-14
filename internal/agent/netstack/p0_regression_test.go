@@ -205,3 +205,59 @@ func TestBirthdayOpenerSurvivesTransientReadError(t *testing.T) {
 		t.Fatalf("expected birthday opener to survive WSAECONNRESET and promote PathIPv4Direct, got %+v", p)
 	}
 }
+
+func TestHandlePunchPingPreservesActiveDirectAndPinned(t *testing.T) {
+	mux, err := ListenDualStack("127.0.0.1:0", "")
+	if err != nil {
+		t.Fatalf("ListenDualStack: %v", err)
+	}
+	defer mux.Close()
+
+	bind := NewMagicBind(mux)
+	bind.SetLocalPeerID(101)
+	defer bind.Close()
+
+	lanCand := &net.UDPAddr{IP: net.ParseIP("192.168.1.50"), Port: 50000}
+	activeDirect := &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 41000}
+	bind.RegisterPeer(202, "pub", []string{lanCand.String(), activeDirect.String()})
+
+	// Mark activeDirect as currently active direct path.
+	bind.mu.Lock()
+	pe := bind.peers[202]
+	bind.mu.Unlock()
+	pe.state.UpdateCandidate(PathIPv4Direct, activeDirect, 15*time.Millisecond, time.Now())
+
+	// Flood 32 distinct ephemeral PunchPing source ports (simulating Birthday Paradox 128-socket opener).
+	for i := 0; i < 32; i++ {
+		ephemeralSrc := &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 42000 + i}
+		ping := protocol.EncodePunchFrame(protocol.PunchFrame{
+			IsPong:    false,
+			Nonce:     uint64(i + 1),
+			SenderID:  202,
+			Timestamp: int64(i),
+		})
+		bind.handlePunchPing(ephemeralSrc, ping)
+	}
+
+	bind.mu.RLock()
+	gotActivePeer, okActive := bind.addrToPeer[activeDirect.String()]
+	gotLANPeer, okLAN := bind.addrToPeer[lanCand.String()]
+	bind.mu.RUnlock()
+
+	if !okActive || gotActivePeer != 202 {
+		t.Fatalf("active direct path %s was evicted from addrToPeer by ephemeral PunchPing burst", activeDirect)
+	}
+	if !okLAN || gotLANPeer != 202 {
+		t.Fatalf("pinned LAN candidate %s was evicted from addrToPeer by ephemeral PunchPing burst", lanCand)
+	}
+}
+
+func TestIsUsablePhysicalIPv4AllowsCGNAT(t *testing.T) {
+	cgnatIP := net.ParseIP("100.64.12.34")
+	if !isUsablePhysicalIPv4(cgnatIP) {
+		t.Fatalf("expected CGNAT IPv4 %v to be usable on physical NIC", cgnatIP)
+	}
+	if isUsableLANIPv4(cgnatIP) {
+		t.Fatalf("expected CGNAT IPv4 %v to remain excluded from LAN candidates", cgnatIP)
+	}
+}

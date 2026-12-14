@@ -1687,3 +1687,114 @@ func TestJitterBufferDiscontinuityResyncAndEngineHardening(t *testing.T) {
 		t.Fatalf("expected failed E2EE key distribution to be retried and succeed, got attempts=%d delivered=%v", attempts.Load(), delivered.Load())
 	}
 }
+
+func TestVoiceEnginePromotionRotatesBeyondMinEpochAndResetsOnRejoin(t *testing.T) {
+	var mu sync.Mutex
+	var sentKeys []protocol.VoiceKeyDistribute
+
+	peer3KP, _ := roomcrypto.GenerateKeyPair()
+	eng, err := NewEngine(Config{
+		LocalPeerID: 2,
+		SendSignaling: func(msgType protocol.MessageType, payload any) error {
+			if msgType == protocol.MsgVoiceKeyDistribute {
+				mu.Lock()
+				sentKeys = append(sentKeys, payload.(protocol.VoiceKeyDistribute))
+				mu.Unlock()
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	// Join as non-coordinator (Host=1 is KeyCoordinator) and receive epoch 1.
+	hostKP, _ := roomcrypto.GenerateKeyPair()
+	eng.ApplyJoined(protocol.VoiceJoinedResponse{
+		ChannelID: "promo-room",
+		PeerID:    2,
+		Members: []protocol.VoiceMember{
+			{PeerID: 1, PlayerName: "Host", VoicePubKey: hostKP.PublicKeyBase64(), IsHost: true},
+			{PeerID: 2, PlayerName: "Guest2", VoicePubKey: eng.PublicKeyBase64()},
+			{PeerID: 3, PlayerName: "Guest3", VoicePubKey: peer3KP.PublicKeyBase64()},
+		},
+		Route: protocol.VoiceRouteUpdate{
+			ChannelID:      "promo-room",
+			ActiveHub:      protocol.VoiceHubVPS,
+			KeyCoordinator: 1,
+			MinEpoch:       1,
+		},
+	})
+
+	// Host=1 departs: server delivers updated Roster first, then RouteUpdate promoting Peer 2 with MinEpoch=1.
+	// Even though Peer 2 never received Host's epoch 1 key, it must rotate to epoch 2 (not 1) to avoid ErrEpochConflict!
+	eng.ApplyRoster(protocol.VoiceRosterEvent{
+		ChannelID: "promo-room",
+		Members: []protocol.VoiceMember{
+			{PeerID: 2, PlayerName: "Guest2", VoicePubKey: eng.PublicKeyBase64()},
+			{PeerID: 3, PlayerName: "Guest3", VoicePubKey: peer3KP.PublicKeyBase64()},
+		},
+	})
+	eng.ApplyRouteUpdate(protocol.VoiceRouteUpdate{
+		ChannelID:      "promo-room",
+		ActiveHub:      protocol.VoiceHubVPS,
+		KeyCoordinator: 2,
+		MinEpoch:       1,
+	})
+
+	if gotEp := eng.CurrentEpoch(); gotEp != 2 {
+		t.Fatalf("expected promoted KeyCoordinator to advance to epoch 2, got %d", gotEp)
+	}
+	mu.Lock()
+	if len(sentKeys) != 1 || sentKeys[0].Epoch != 2 || sentKeys[0].TargetPeerID != 3 {
+		t.Fatalf("expected 1 epoch-2 key distribution to peer 3, got %+v", sentKeys)
+	}
+	mu.Unlock()
+
+	// Reconnect/rejoin to a restarted channel starting at epoch 1: ApplyJoined must reset VoiceCipher cleanly.
+	eng.ApplyJoined(protocol.VoiceJoinedResponse{
+		ChannelID: "promo-room",
+		PeerID:    20,
+		Members: []protocol.VoiceMember{
+			{PeerID: 20, PlayerName: "Guest2", VoicePubKey: eng.PublicKeyBase64()},
+		},
+		Route: protocol.VoiceRouteUpdate{
+			ChannelID:      "promo-room",
+			ActiveHub:      protocol.VoiceHubVPS,
+			KeyCoordinator: 20,
+		},
+	})
+	if gotEp := eng.CurrentEpoch(); gotEp != 1 {
+		t.Fatalf("expected fresh epoch 1 after ApplyJoined reset, got %d", gotEp)
+	}
+
+	// Host engine must not probe itself for recovery during remote Guest HostDegraded.
+	hostEng, err := NewEngine(Config{LocalPeerID: 1})
+	if err != nil {
+		t.Fatalf("NewEngine host: %v", err)
+	}
+	defer hostEng.Close()
+	hostEng.ApplyJoined(protocol.VoiceJoinedResponse{
+		ChannelID: "flap-room",
+		PeerID:    1,
+		Members: []protocol.VoiceMember{
+			{PeerID: 1, PlayerName: "Host", VoicePubKey: hostEng.PublicKeyBase64(), IsHost: true},
+		},
+		Route: protocol.VoiceRouteUpdate{
+			ChannelID:      "flap-room",
+			ActiveHub:      protocol.VoiceHubVPS,
+			Reason:         protocol.VoiceReasonHostDegraded,
+			HostOnline:     true,
+			HostVoiceIP:    "10.10.0.1",
+			HostVoicePort:  48100,
+			KeyCoordinator: 1,
+		},
+	})
+	hostEng.mu.Lock()
+	canRec := hostEng.canRecoverToHostLocked()
+	hostEng.mu.Unlock()
+	if canRec {
+		t.Fatalf("Host engine should not self-recover during remote VoiceReasonHostDegraded")
+	}
+}

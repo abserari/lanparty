@@ -125,6 +125,7 @@ private fun loadSavedConfig(context: Context): ConnectionConfig {
     return ConnectionConfig(
         serverUrl = sp.getString("server_url", "").orEmpty(),
         groupSecret = sp.getString("group_secret", "").orEmpty(),
+        relayAddr = sp.getString("relay_addr", "").orEmpty(),
         roomCode = sp.getString("room_code", "").orEmpty(),
         roomPass = sp.getString("room_pass", "").orEmpty(),
         playerName = sp.getString("player_name", Build.MODEL ?: "AndroidPad").orEmpty()
@@ -137,6 +138,7 @@ private fun saveConfig(context: Context, cfg: ConnectionConfig) {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
         .putString("server_url", cfg.serverUrl)
         .putString("group_secret", cfg.groupSecret)
+        .putString("relay_addr", cfg.relayAddr)
         .putString("room_code", cfg.roomCode)
         .putString("room_pass", cfg.roomPass)
         .putString("player_name", cfg.playerName)
@@ -295,11 +297,32 @@ private fun LanPartyScreen() {
         }
         runCatching {
             val parsed = JSONObject(Mobile.parseInviteJSON(raw))
+            val parsedServer = parsed.optString("s", "").ifBlank { parsed.optString("server_url", "") }
+            val parsedRoom = parsed.optString("r", "").ifBlank { parsed.optString("room_code", "") }
+            val hasServer = parsedServer.isNotBlank()
+            val parsedSecret = when {
+                parsed.has("k") -> parsed.optString("k", "")
+                parsed.has("group_secret") -> parsed.optString("group_secret", "")
+                hasServer -> ""
+                else -> config.groupSecret
+            }
+            val parsedPass = when {
+                parsed.has("p") -> parsed.optString("p", "")
+                parsed.has("room_pass") -> parsed.optString("room_pass", "")
+                else -> ""
+            }
+            val parsedRelay = when {
+                parsed.has("l") -> parsed.optString("l", "")
+                parsed.has("relay_addr") -> parsed.optString("relay_addr", "")
+                hasServer -> ""
+                else -> config.relayAddr
+            }
             config = config.copy(
-                serverUrl = parsed.optString("server_url", config.serverUrl).ifBlank { config.serverUrl },
-                groupSecret = parsed.optString("group_secret", config.groupSecret),
-                roomCode = parsed.optString("room_code", config.roomCode).ifBlank { config.roomCode },
-                roomPass = parsed.optString("room_pass", config.roomPass),
+                serverUrl = if (hasServer) parsedServer else config.serverUrl,
+                groupSecret = parsedSecret,
+                relayAddr = parsedRelay,
+                roomCode = parsedRoom.ifBlank { config.roomCode },
+                roomPass = parsedPass,
             )
             saveConfig(context, config)
             Toast.makeText(context, "已解析邀请口令：${config.roomCode}", Toast.LENGTH_SHORT).show()

@@ -59,9 +59,15 @@ object VpnStateStore {
     }
 }
 
-class LanPartyVpnService : VpnService(), Callback {
+class LanPartyVpnService : VpnService() {
 
+    private val sessionLock = Any()
+    @Volatile
     private var session: Session? = null
+    @Volatile
+    private var sessionGen: Long = 0L
+    @Volatile
+    private var lastNotificationText: String = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -75,12 +81,12 @@ class LanPartyVpnService : VpnService(), Callback {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                startForegroundCompat(buildNotification("正在连接房间..."))
                 val cfgJson = intent.getStringExtra(EXTRA_CONFIG_JSON).orEmpty()
                 if (cfgJson.isBlank()) {
-                    stopSelf()
+                    stopForegroundAndSelf()
                     return START_NOT_STICKY
                 }
-                startForegroundCompat(buildNotification("正在连接房间..."))
                 startNewSession(cfgJson)
             }
         }
@@ -99,9 +105,15 @@ class LanPartyVpnService : VpnService(), Callback {
     }
 
     private fun startNewSession(configJson: String) {
-        session?.stop()
-        session = null
-        VpnStateStore.activeSession = null
+        val prev: Session?
+        val myGen: Long
+        synchronized(sessionLock) {
+            prev = session
+            session = null
+            myGen = ++sessionGen
+            VpnStateStore.activeSession = null
+        }
+        prev?.stop()
 
         VpnStateStore.updateState { cur ->
             cur.copy(
@@ -113,44 +125,70 @@ class LanPartyVpnService : VpnService(), Callback {
         }
         VpnStateStore.appendLog("vpn", "启动 LANParty 核心引擎")
 
+        val scopedCallback = object : Callback {
+            override fun openTunnel(virtualIP: String, subnetCIDR: String, mtu: Int): Int =
+                this@LanPartyVpnService.openTunnel(virtualIP, subnetCIDR, mtu)
+
+            override fun closeTunnel() = this@LanPartyVpnService.closeTunnel()
+
+            override fun onEvent(eventJSON: String) =
+                this@LanPartyVpnService.onSessionEvent(myGen, eventJSON)
+        }
+
         try {
-            val newSession = Mobile.startSession(configJson, this)
-            session = newSession
-            VpnStateStore.activeSession = newSession
+            val newSession = Mobile.startSession(configJson, scopedCallback)
+            val stale = synchronized(sessionLock) {
+                if (sessionGen != myGen) {
+                    true
+                } else {
+                    session = newSession
+                    VpnStateStore.activeSession = newSession
+                    false
+                }
+            }
+            if (stale) {
+                newSession.stop()
+            }
         } catch (e: Exception) {
             val errMsg = e.message ?: "启动失败"
             VpnStateStore.appendLog("error", errMsg)
-            VpnStateStore.updateState { cur ->
-                cur.copy(
-                    running = false,
-                    signalingState = "disconnected",
-                    message = "启动失败",
-                    lastError = errMsg,
-                )
+            val isCurrent = synchronized(sessionLock) { sessionGen == myGen }
+            if (isCurrent) {
+                VpnStateStore.updateState { cur ->
+                    cur.copy(
+                        running = false,
+                        signalingState = "disconnected",
+                        message = "启动失败",
+                        lastError = errMsg,
+                    )
+                }
+                stopForegroundAndSelf()
             }
-            stopForegroundAndSelf()
         }
     }
 
     private fun stopActiveSession() {
-        val current = session
-        session = null
-        VpnStateStore.activeSession = null
+        val current: Session?
+        synchronized(sessionLock) {
+            current = session
+            session = null
+            sessionGen++
+            VpnStateStore.activeSession = null
+        }
         if (current != null) {
             current.stop()
-        } else {
-            VpnStateStore.updateState { cur ->
-                cur.copy(
-                    running = false,
-                    signalingState = "disconnected",
-                    message = "已断开",
-                )
-            }
-            stopForegroundAndSelf()
         }
+        VpnStateStore.updateState { cur ->
+            cur.copy(
+                running = false,
+                signalingState = "disconnected",
+                message = "已断开",
+            )
+        }
+        stopForegroundAndSelf()
     }
 
-    override fun openTunnel(virtualIP: String, subnetCIDR: String, mtu: Int): Int {
+    private fun openTunnel(virtualIP: String, subnetCIDR: String, mtu: Int): Int {
         val (networkAddr, prefixLen) = parseIpv4Cidr(subnetCIDR)
         val safeMtu = mtu.coerceIn(1200, 1500)
 
@@ -175,11 +213,14 @@ class LanPartyVpnService : VpnService(), Callback {
         return pfd.detachFd()
     }
 
-    override fun closeTunnel() {
+    private fun closeTunnel() {
         VpnStateStore.appendLog("vpn", "虚拟网卡已关闭")
     }
 
-    override fun onEvent(eventJSON: String) {
+    private fun onSessionEvent(gen: Long, eventJSON: String) {
+        if (sessionGen != gen) {
+            return
+        }
         try {
             val evt = JSONObject(eventJSON)
             val type = evt.optString("type")
@@ -209,9 +250,18 @@ class LanPartyVpnService : VpnService(), Callback {
                     if (err.isNotBlank()) {
                         VpnStateStore.appendLog("error", err)
                     }
-                    session = null
-                    VpnStateStore.activeSession = null
-                    stopForegroundAndSelf()
+                    val shouldStop = synchronized(sessionLock) {
+                        if (sessionGen == gen) {
+                            session = null
+                            VpnStateStore.activeSession = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldStop) {
+                        stopForegroundAndSelf()
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -242,7 +292,7 @@ class LanPartyVpnService : VpnService(), Callback {
                 "LANParty 虚拟局域网连接",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "保持 LANParty P2P 虚拟局域网与游戏串流通道后台在线"
+                description = "保持 LANParty P2P 虚拟局域网通道后台在线"
                 setShowBadge(false)
             }
             mgr.createNotificationChannel(channel)
@@ -288,11 +338,16 @@ class LanPartyVpnService : VpnService(), Callback {
     }
 
     private fun updateNotification(text: String) {
+        if (text == lastNotificationText) {
+            return
+        }
+        lastNotificationText = text
         val mgr = getSystemService(NotificationManager::class.java)
         mgr.notify(NOTIFICATION_ID, buildNotification(text))
     }
 
     private fun stopForegroundAndSelf() {
+        lastNotificationText = ""
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -301,16 +356,20 @@ class LanPartyVpnService : VpnService(), Callback {
         val parts = cidr.trim().split("/")
         val ipStr = parts.getOrNull(0).orEmpty().ifBlank { "10.10.0.0" }
         val prefix = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(8, 30) ?: 24
-        val addr = InetAddress.getByName(ipStr)
-        if (addr !is Inet4Address) {
+        val octets = ipStr.split(".")
+        if (octets.size != 4) {
             return "10.10.0.0" to 24
         }
-        val raw = addr.address
+        val bytes = IntArray(4)
+        for (i in 0 until 4) {
+            val v = octets[i].toIntOrNull()
+            if (v == null || v < 0 || v > 255) {
+                return "10.10.0.0" to 24
+            }
+            bytes[i] = v
+        }
         val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
-        val ipInt = ((raw[0].toInt() and 0xFF) shl 24) or
-            ((raw[1].toInt() and 0xFF) shl 16) or
-            ((raw[2].toInt() and 0xFF) shl 8) or
-            (raw[3].toInt() and 0xFF)
+        val ipInt = (bytes[0] shl 24) or (bytes[1] shl 16) or (bytes[2] shl 8) or bytes[3]
         val netInt = ipInt and mask
         val netStr = "${(netInt ushr 24) and 0xFF}.${(netInt ushr 16) and 0xFF}.${(netInt ushr 8) and 0xFF}.${netInt and 0xFF}"
         return netStr to prefix

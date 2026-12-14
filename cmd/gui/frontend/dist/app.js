@@ -1603,9 +1603,14 @@ async function joinFromQuickInput() {
   if (raw.indexOf('LP1-') === 0) {
     try {
       const inv = await backend().ParseInvite(raw);
-      if (inv.s) $('serverUrl').value = inv.s;
-      if (typeof inv.k === 'string') $('groupSecret').value = inv.k;
-      if (typeof inv.l === 'string') $('relayAddr').value = inv.l;
+      if (inv.s) {
+        $('serverUrl').value = inv.s;
+        $('groupSecret').value = typeof inv.k === 'string' ? inv.k : '';
+        $('relayAddr').value = typeof inv.l === 'string' ? inv.l : '';
+      } else {
+        if (typeof inv.k === 'string') $('groupSecret').value = inv.k;
+        if (typeof inv.l === 'string') $('relayAddr').value = inv.l;
+      }
       saveForm();
       renderServerProfiles();
       const label = inv.g ? ('#' + inv.r + ' · ' + inv.g) : ('#' + inv.r);

@@ -27,7 +27,8 @@ const (
 	speakingHoldDuration               = 400 * time.Millisecond
 	levelsReportInterval               = 100 * time.Millisecond
 	maxLoopbackQueueFrames             = 6
-	maxFramesPerEpoch           uint64 = 1 << 20
+	maxFramesPerEpoch           uint64 = 25000 // strictly < roomcrypto.MaxEncryptFramesPerEpoch (30000 < 2^15)
+	maxEpochAge                        = 10 * time.Minute
 )
 
 // TunnelPathProvider returns the current WireGuard/MagicBind transport path to the room host
@@ -237,9 +238,10 @@ type VoiceEngine struct {
 	distributedKeys map[uint64]distributedKeyRecord
 
 	// Transmit sequence/timestamp state (randomized per session to prevent nonce reuse).
-	txSeq         uint16
-	txTimestamp   uint32
-	txEpochFrames uint64
+	txSeq          uint16
+	txTimestamp    uint32
+	txEpochFrames  uint64
+	epochStartedAt time.Time
 
 	// Remote peers & loopback queue.
 	roster        map[uint64]protocol.VoiceMember
@@ -381,8 +383,11 @@ func (e *VoiceEngine) ApplyJoined(resp protocol.VoiceJoinedResponse) {
 	e.txSeq = initSeq
 	e.txTimestamp = initTS
 	e.txEpochFrames = 0
+	e.epochStartedAt = time.Time{}
+	e.serverRoute = protocol.VoiceRouteUpdate{}
 	e.survivalToken = resp.SurvivalToken
 	clear(e.distributedKeys)
+	e.cipher.Reset()
 	e.mu.Unlock()
 
 	e.SetSessionCredentials(resp.PeerID, resp.RelayToken)
@@ -563,6 +568,7 @@ func (e *VoiceEngine) ApplyRouteUpdate(route protocol.VoiceRouteUpdate) {
 		e.vpsAddrStr = route.VPSRelayAddr
 	}
 
+	prevCoord := e.serverRoute.KeyCoordinator
 	e.serverRoute = route
 
 	// Ensure required UDP sockets are open when running.
@@ -624,8 +630,16 @@ func (e *VoiceEngine) ApplyRouteUpdate(route protocol.VoiceRouteUpdate) {
 	}
 
 	// Key coordination if this peer is the designated KeyCoordinator.
+	// When promoted after a previous coordinator departed, always rotate to a fresh epoch
+	// above max(localEpoch, route.MinEpoch) for forward secrecy and to prevent ErrEpochConflict.
 	if e.localPeerID != 0 && route.KeyCoordinator == e.localPeerID {
-		keyMsgs = e.ensureAndCollectKeysLocked()
+		if prevCoord != 0 && prevCoord != e.localPeerID {
+			if msgs, err := e.rotateKeyLocked(); err == nil {
+				keyMsgs = msgs
+			}
+		} else {
+			keyMsgs = e.ensureAndCollectKeysLocked()
+		}
 	}
 
 	if e.connected {
@@ -684,6 +698,12 @@ func (e *VoiceEngine) ApplyRoster(evt protocol.VoiceRosterEvent) {
 			memberLeft = true
 			delete(e.peers, oldID)
 			delete(e.distributedKeys, oldID)
+		}
+	}
+	// Also prune any ghost peer tracks created by in-flight UDP packets after a prior departure.
+	for id := range e.peers {
+		if _, stillHere := nextRoster[id]; !stillHere {
+			delete(e.peers, id)
 		}
 	}
 
@@ -1444,7 +1464,15 @@ func (e *VoiceEngine) canRecoverToHostLocked() bool {
 	if e.localFailover || e.serverRoute.ActiveHub == protocol.VoiceHubHost {
 		return true
 	}
-	return e.serverRoute.ActiveHub == protocol.VoiceHubVPS && e.serverRoute.Reason == protocol.VoiceReasonHostDegraded
+	if e.serverRoute.ActiveHub == protocol.VoiceHubVPS && e.serverRoute.Reason == protocol.VoiceReasonHostDegraded {
+		// If this client is the Room Host itself, pinging its own local HostSFU (0ms RTT)
+		// does not mean remote Guests recovered; only degraded Guests should probe and clear degradation.
+		if self, ok := e.roster[e.localPeerID]; ok && self.IsHost {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 func (e *VoiceEngine) sendPeriodicPings() {
@@ -1456,9 +1484,17 @@ func (e *VoiceEngine) sendPeriodicPings() {
 	}
 	hub := e.effectiveHub
 	probeHost := e.canRecoverToHostLocked()
-	// Retry any previously failed E2EE key distributions on the periodic tick.
+	// Retry any previously failed E2EE key distributions on the periodic tick,
+	// and rotate keys on a time schedule even when the coordinator is silent/muted
+	// so long-lived channels never approach 16-bit seq or 32-bit timestamp wraparound.
 	if e.localPeerID != 0 && e.serverRoute.KeyCoordinator == e.localPeerID {
-		keyMsgs = e.ensureAndCollectKeysLocked()
+		if !e.epochStartedAt.IsZero() && time.Since(e.epochStartedAt) >= maxEpochAge {
+			if msgs, err := e.rotateKeyLocked(); err == nil {
+				keyMsgs = msgs
+			}
+		} else {
+			keyMsgs = e.ensureAndCollectKeysLocked()
+		}
 	}
 	e.mu.Unlock()
 
@@ -1786,6 +1822,20 @@ func (e *VoiceEngine) ensureStandaloneMuxLocked() error {
 	return nil
 }
 
+func (e *VoiceEngine) nextSafeEpochLocked(curEp uint16) uint16 {
+	base := curEp
+	if minEp := e.serverRoute.MinEpoch; minEp != 0 {
+		if base == 0 || uint16(minEp-base) < 0x8000 {
+			base = minEp
+		}
+	}
+	nextEp := base + 1
+	if nextEp == 0 {
+		nextEp = 1
+	}
+	return nextEp
+}
+
 func (e *VoiceEngine) ensureAndCollectKeysLocked() []keyDistMsg {
 	ep, key, ok := e.cipher.CurrentEpoch()
 	if !ok {
@@ -1793,22 +1843,22 @@ func (e *VoiceEngine) ensureAndCollectKeysLocked() []keyDistMsg {
 		if err != nil {
 			return nil
 		}
-		ep = 1
+		ep = e.nextSafeEpochLocked(0)
 		if err := e.cipher.SetEpochKey(ep, newKey); err != nil {
 			return nil
 		}
 		e.txEpochFrames = 0
+		e.epochStartedAt = time.Now()
 		key = newKey
+	} else if e.epochStartedAt.IsZero() {
+		e.epochStartedAt = time.Now()
 	}
 	return e.sealKeysForPeersLocked(ep, key)
 }
 
 func (e *VoiceEngine) rotateKeyLocked() ([]keyDistMsg, error) {
 	curEp, _, _ := e.cipher.CurrentEpoch()
-	nextEp := curEp + 1
-	if nextEp == 0 {
-		nextEp = 1
-	}
+	nextEp := e.nextSafeEpochLocked(curEp)
 	newKey, err := roomcrypto.RandomKey()
 	if err != nil {
 		return nil, err
@@ -1817,6 +1867,7 @@ func (e *VoiceEngine) rotateKeyLocked() ([]keyDistMsg, error) {
 		return nil, err
 	}
 	e.txEpochFrames = 0
+	e.epochStartedAt = time.Now()
 	e.distributedKeys = make(map[uint64]distributedKeyRecord)
 	return e.sealKeysForPeersLocked(nextEp, newKey), nil
 }
