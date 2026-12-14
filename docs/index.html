@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LANParty — 面向游戏玩家的开源虚拟局域网联机工具</title>
-  <meta name="description" content="基于用户态 WireGuard 的轻量级可自托管 P2P 虚拟局域网，支持 4-over-6 直连、对称型 NAT 穿透、游戏广播透传、LP1 一键邀请口令，覆盖 Windows、macOS 与 Linux。">
+  <meta name="description" content="基于用户态 WireGuard 的轻量级可自托管 P2P 虚拟局域网，支持 4-over-6 直连、对称型 NAT 穿透、双模 E2EE 开黑语音与设备热切换、房间共享架文件互传、三端原生系统托盘与 LP1 一键邀请口令。">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="site.css">
 </head>
@@ -258,8 +258,8 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up 
         <div class="features-grid">
           <article class="feature-card">
             <div class="feature-meta">01 · HAPPY EYEBALLS</div>
-            <h3>4-over-6 优先与对称 NAT 穿透</h3>
-            <p>内网统一 IPv4 <code>10.10.0.0/24</code>，外层自动探测并择优：LAN 直连 &gt; IPv6 直连 &gt; 公网 IPv4 / 对称 NAT 穿透（端口预测、生日悖论、双端反对角低 TTL 预打洞）&gt; VPS 兜底。</p>
+            <h3>4-over-6 优先、代理绕过与对称穿透</h3>
+            <p>内网统一 IPv4 <code>10.10.0.0/24</code>，外层自动择优：LAN 直连 &gt; IPv6 直连 &gt; UPnP/NAT-PMP 与对称 NAT 打洞（端口预测、生日悖论、反对角预打洞）&gt; VPS 兜底；三端自动绕过 Clash/Mihomo 代理 TUN。</p>
           </article>
           <article class="feature-card">
             <div class="feature-meta">02 · GAME DISCOVERY</div>
@@ -267,24 +267,24 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up 
             <p>用户态拦截 <code>255.255.255.255</code> 与 <code>224.0.2.60</code> 局域网发现包并加密单播透传；房主自动完成玩家间 <code>10.10.0.x → 10.10.0.y</code> 转发，不污染系统路由表。</p>
           </article>
           <article class="feature-card">
-            <div class="feature-meta">03 · ONE-CLICK JOIN</div>
-            <h3>LP1 一键房间邀请口令</h3>
-            <p>将信令地址、群密钥、房间号与密码编码为一条 <code>LP1-...</code> 短口令，同时支持 GUI 一键解析加入与 CLI <code>-invite</code> 启动，发微信/QQ 群即点即连。</p>
+            <div class="feature-meta">03 · DUAL-MODE E2EE VOICE</div>
+            <h3>开黑语音、容灾不断麦与设备热切换</h3>
+            <p>大厅免提权直接开麦，进房自动优先走房主网络（零 VPS 流量），房主掉线 &lt; 1.5s 切至 VPS 中转不断麦；全程 <code>roomcrypto</code> 加密，支持麦克风/耳机热切换、试听耳机、热插拔恢复与每人独立调音。</p>
           </article>
           <article class="feature-card">
-            <div class="feature-meta">04 · TELEMETRY</div>
-            <h3>网络画像、流量抖动与隧道内测速</h3>
-            <p>实时展示每位玩家的 NAT 类型徽章、打洞策略、延迟 ± RFC 3550 抖动、收发速率与直连包占比；内置穿透防火墙的隧道内 ICMP 一键测速。</p>
+            <div class="feature-meta">04 · SHARED SHELF</div>
+            <h3>拖拽上架、Mod 增量同步与按需直连</h3>
+            <p>支持 1v1 定向发送与房间共享架（原生拖入窗口即可上架、文件零上传 VPS），支持 SHA-256 增量同步与断点续传；大文件自动协商 <code>/32</code> 临时直连，默认开启游戏保护限速与 P0 语音优先。</p>
           </article>
           <article class="feature-card">
-            <div class="feature-meta">05 · ZERO-TRUST RELAY</div>
-            <h3>端到端加密，服务端零可见</h3>
-            <p>所有游戏流量均在客户端由 WireGuard Noise 协议加密后发出，即使回落到 VPS 中继也只转发密文载荷，内置令牌桶限流与 25s 断线重连宽限期。</p>
+            <div class="feature-meta">05 · ONE-CLICK &amp; TELEMETRY</div>
+            <h3>LP1 一键口令、网络画像与隧道测速</h3>
+            <p>复制 <code>LP1-...</code> 口令即可免填参数一键进房；实时展示每位玩家的 NAT 类型、打洞策略、延迟 ± 抖动与直连包占比，内置穿透防火墙的隧道内 ICMP 测速。</p>
           </article>
           <article class="feature-card">
-            <div class="feature-meta">06 · CLEAN EXIT</div>
-            <h3>三端便携，退出零残留</h3>
-            <p>Windows 基于 Wintun、macOS 基于内核 <code>utun</code>、Linux 基于 <code>/dev/net/tun</code>，自动检测子网路由冲突，关闭程序自动清理临时路由与虚拟网卡。</p>
+            <div class="feature-meta">06 · NATIVE TRAY &amp; CLEAN EXIT</div>
+            <h3>三端原生系统托盘与退出零残留</h3>
+            <p>Windows / macOS / Linux 零依赖原生系统托盘，支持关闭收进托盘后台挂机、托盘快捷开闭麦与复制口令；退出程序自动清理临时路由与虚拟网卡，不留系统残留。</p>
           </article>
         </div>
       </div>
@@ -368,12 +368,12 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up 
           <a class="resource-card" href="gui-preview.html">
             <div class="feature-meta">LIVE GUI PREVIEW</div>
             <h3>桌面端 GUI 实时在线预览 →</h3>
-            <p>直接在浏览器体验真实桌面端界面：零溢出成员表、可折叠拓扑、双模 E2EE 语音、房间共享架、全局快捷键与白天/深色主题。</p>
+            <p>直接在浏览器体验真实桌面端界面：零溢出成员表、可折叠拓扑、双模 E2EE 语音与设备切换、房间共享架、全局快捷键与白天/深色主题。</p>
           </a>
           <a class="resource-card" href="guide.html">
             <div class="feature-meta">MANUAL</div>
             <h3>完整使用手册 →</h3>
-            <p>三端安装、游戏实操、遥测指标解读、VPS 部署、CLI 参数表与可搜索的排障 FAQ。</p>
+            <p>多端安装、热门游戏实操、开黑语音与共享架互传、系统托盘与快捷键、VPS 部署、CLI 参数与可搜索排障 FAQ。</p>
           </a>
           <a class="resource-card" href="how-it-works.html">
             <div class="feature-meta">INTERACTIVE LAB</div>
