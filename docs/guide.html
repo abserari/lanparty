@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>使用手册 — LANParty 虚拟局域网联机工具</title>
-  <meta name="description" content="LANParty 完整使用手册：Windows/macOS/Linux 安装配置、房间邀请口令开黑、热门游戏局域网联机步骤、网络体检与链路遥测解读、VPS 自托管部署与排障指南。">
+  <meta name="description" content="LANParty 完整使用手册：Windows/macOS/Linux 安装配置、房间邀请口令开黑、双模 E2EE 语音与设备热切换、房间共享架文件互传、三端原生系统托盘、热门游戏联机步骤、网络体检、VPS 自托管部署与排障指南。">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="site.css">
 </head>
@@ -52,16 +52,19 @@
           <li><a href="#install">1. 下载与安装</a></li>
           <li><a href="#session">2. 建房与一键加入</a></li>
           <li><a href="#games">3. 热门游戏联机实操</a></li>
-          <li><a href="#telemetry">4. 读懂网络体检与遥测</a></li>
+          <li><a href="#voice">4. 开黑语音频道</a></li>
+          <li><a href="#transfer">5. 文件互传与共享架</a></li>
+          <li><a href="#desktop">6. 系统托盘与快捷键</a></li>
+          <li><a href="#telemetry">7. 网络体检与遥测</a></li>
         </ul>
       </div>
 
       <div class="toc-group">
         <div class="toc-title">部署与进阶</div>
         <ul class="toc-list">
-          <li><a href="#vps">5. 自托管 VPS 部署</a></li>
-          <li><a href="#cli">6. 命令行参数速查</a></li>
-          <li><a href="#faq">7. 常见问题排障 FAQ</a></li>
+          <li><a href="#vps">8. 自托管 VPS 部署</a></li>
+          <li><a href="#cli">9. 命令行参数速查</a></li>
+          <li><a href="#faq">10. 常见问题排障 FAQ</a></li>
         </ul>
       </div>
     </aside>
@@ -69,26 +72,26 @@
     <article class="docs-article">
       <h1>LANParty 使用手册</h1>
       <p class="lead">
-        从零上手三端客户端、一分钟联机开黑、读懂 NAT 与路径指标，以及部署属于自己朋友圈的轻量级自托管服务器。
+        从零上手多端客户端、一分钟联机开黑、使用双模 E2EE 语音与房间共享架文件互传、读懂 NAT 与路径指标，以及部署属于自己朋友圈的轻量级自托管服务器。
       </p>
 
       <div id="guideSearchEmpty" class="callout warn" hidden>
         <strong>没有找到匹配的章节</strong>
-        <p>请尝试更换关键字（例如：wintun、macOS、端口、防火墙、对称 NAT、Docker）。</p>
+        <p>请尝试更换关键字（例如：wintun、macOS、语音、麦克风、共享架、托盘、快捷键、防火墙、对称 NAT、Docker）。</p>
       </div>
 
       <!-- 1. Install -->
       <section id="install" class="docs-section">
         <h2>1. 下载与安装</h2>
         <p>
-          前往 <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载对应平台的压缩包（GUI 前端资源已全部内嵌在单个二进制中，无需安装 Node.js 或其他运行时）。
+          前往 <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载对应平台的预编译包（桌面 GUI 前端资产已全部内嵌在单个二进制中，无需安装 Node.js 或其他运行时）。也可以先在 <a href="gui-preview.html">在线界面预览</a> 中直接体验完整桌面端 UI。
         </p>
 
         <h3>Windows（amd64）</h3>
         <ol>
           <li><strong>推荐（安装版）</strong>：下载 <strong><code>LANParty-Setup-windows-amd64.exe</code></strong> 并双击运行向导，自动安装到 <code>C:\Program Files\LANParty</code>，内置官方签名 <code>wintun.dll</code> 与桌面/开始菜单快捷方式；后续可直接覆盖升级，或在 Windows「设置 → 应用」中一键卸载。</li>
           <li><strong>便携（免安装版）</strong>：下载 <code>lanparty-gui-windows-amd64.zip</code>（同样已内置 <code>wintun.dll</code>），解压后直接双击 <code>lanparty-gui.exe</code>。</li>
-          <li><strong>一键提权</strong>：程序已嵌入 <code>requireAdministrator</code> 清单，双击即自动弹出 UAC 确认框，无需手动右键提权（若首次运行触发 SmartScreen 提示，点「更多信息 → 仍要运行」通过一次即可）。</li>
+          <li><strong>一键提权与自动防火墙放行</strong>：程序已嵌入 <code>requireAdministrator</code> 清单，双击即自动弹出 UAC 确认框；启动时自动为虚拟局域网流量添加 Windows 防火墙放行规则（首次运行未商业签名的安装包若触发 SmartScreen 提示，点「更多信息 → 仍要运行」即可）。</li>
         </ol>
         <div class="callout ok">
           <strong>退出零残留</strong>
@@ -125,6 +128,11 @@ sudo ./LANParty.app/Contents/MacOS/lanparty-gui</code></pre>
 sudo setcap cap_net_admin=ep ./lanparty-gui
 ./lanparty-gui</code></pre>
         </div>
+
+        <h3>Android（预览版 APK）</h3>
+        <p>
+          Releases 同步提供基于原生 <code>VpnService</code> 与 Jetpack Compose 的 Android 客户端 APK（支持 <code>arm64</code> / <code>amd64</code>），可直接输入信令地址或粘贴 <code>LP1-...</code> 邀请口令加入局域网房间（移动端体验仍在持续打磨中）。
+        </p>
       </section>
 
       <!-- 2. Session -->
@@ -227,9 +235,120 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
         </div>
       </section>
 
-      <!-- 4. Telemetry -->
+      <!-- 4. Voice -->
+      <section id="voice" class="docs-section">
+        <h2>4. 开黑语音频道</h2>
+        <p>
+          LANParty 内置双模端到端加密（<code>roomcrypto</code>：X25519 + ChaCha20-Poly1305）语音引擎，兼顾「未进游戏先聊天」和「房主掉线不断麦」两种开黑场景：
+        </p>
+
+        <h3>大厅语音频道 vs 房间内语音</h3>
+        <ul>
+          <li><strong>大厅语音频道（免提权、免虚拟网卡）</strong>：连上信令服务器后，左侧即可看到常驻大厅语音频道（如 <code>开黑大厅 #1</code> / <code>#2</code>），也可一键新建自定义语音频道。大厅语音不创建虚拟网卡、不要求管理员权限，通过独立 UDP 链路走 VPS SFU 端到端加密开麦。</li>
+          <li><strong>房间内语音（优先走房主网络，断线 &lt; 1.5s 自动容灾）</strong>：进入游戏房后一键加入房间语音，默认优先经房主 Host SFU 转发（<strong>零 VPS 流量</strong>）；当房主断网、关房或线路持续高丢包时，客户端自动无感切换至 VPS 语音中转并弹出提示，原房成员（含加密房间）无需重进即可不断麦继续沟通。</li>
+        </ul>
+
+        <h3>读懂底部语音条的传输徽标</h3>
+        <p>底部常驻语音条实时展示当前语音路径、RTT 与丢包率；点击路径徽标可查看详情或手动切换「自动优选 / 强制 VPS 中转」：</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>状态徽标</th>
+                <th>含义</th>
+                <th>说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="tag ok">房主网络 (LAN)</span></td>
+                <td>走房主 SFU · 局域网直连</td>
+                <td>零 VPS 流量，极低延迟</td>
+              </tr>
+              <tr>
+                <td><span class="tag ok">房主网络 (P2P)</span></td>
+                <td>走房主 SFU · IPv6 / IPv4 直连</td>
+                <td>零 VPS 流量，直连房主转发</td>
+              </tr>
+              <tr>
+                <td><span class="tag warn">房主网络 (经中继)</span></td>
+                <td>走房主 SFU，但你与房主隧道经 VPS 中继</td>
+                <td>若延迟偏高，可点徽标切「强制 VPS 中转」单跳直达</td>
+              </tr>
+              <tr>
+                <td><span class="tag hard">VPS 中转</span></td>
+                <td>走 VPS 语音 SFU（端到端加密）</td>
+                <td>大厅语音频道、房主离线兜底、弱网容灾或手动开启</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>麦克风 / 耳机热切换、试听与降噪调音</h3>
+        <ul>
+          <li><strong>麦克风与耳机切选即生效</strong>：点击底部语音条「<strong>设置</strong>」进入语音设置弹窗，自动完成权限预热枚举并展示真实硬件名称（如 <code>HyperX QuadCast S</code>、<code>AirPods Pro</code>）。在下拉框切换输入或输出设备后会<strong>立即持久化并热切换到当前通话 / 回环</strong>，无需退出频道。</li>
+          <li><strong>一键试听耳机 &amp; 热插拔自动恢复</strong>：点击「<strong>试听耳机</strong>」会直接通过当前选中的输出设备播放三音提示音确认通路；通话中途拔掉 USB/蓝牙麦或耳机时，客户端自动检测设备变更并回退到系统默认设备重启音频桥，不卡死麦克风。（注：部分不支持浏览器 <code>setSinkId</code> 的 WebView 平台会自动由操作系统默认音频输出接管，弹窗会明确给出提示。）</li>
+          <li><strong>自由麦 / 按键说话（PTT）与本地试麦</strong>：默认自由麦（VAD 门限 + 300ms 尾音保持防吃字）；切至 PTT 可自定义快捷键，Windows 支持游戏全屏下全局监听。内置回声消除（AEC）、降噪与自动增益（AGC），点「<strong>本地试麦</strong>」可实时回听处理后人声。</li>
+          <li><strong>每人独立音量</strong>：在语音频道成员列表中可单独调节每位队友音量（<code>0%</code>–<code>200%</code>，带防爆音软限幅）或仅本地静音某位队友。</li>
+        </ul>
+      </section>
+
+      <!-- 5. Transfer -->
+      <section id="transfer" class="docs-section">
+        <h2>5. 房间文件互传与共享架</h2>
+        <p>
+          开黑时经常需要给队友发 Mod 包、地图存档或整合包。LANParty 内置两种互传方式，<strong>所有文件数据均在虚拟局域网内端到端加密直传，零上传到 VPS</strong>：
+        </p>
+        <ul>
+          <li><strong>点对点定向发送（1v1 Offer）</strong>：在成员表对应队友行点击「<strong>发送文件</strong>」选择单个文件或游戏目录，对方确认并选择保存位置后即开始传输。</li>
+          <li><strong>房间共享架（全房按需拉取）</strong>：在「文件共享架」卡片点击「<strong>+ 上架文件/文件夹</strong>」，或直接把文件/文件夹从资源管理器 / Finder <strong>原生拖拽进 LANParty 窗口</strong>即可一键上架（支持分类、备注与「需手动确认」选项）；房主还可开启「仅房主可上架」。</li>
+          <li><strong>Mod 增量同步 &amp; 断点续传</strong>：对目录或共享架条目点击「<strong>增量同步到本地目录</strong>」时，客户端按 SHA-256 清单比对本地已有文件，直接跳过未改动的大文件与分块，只拉取新增/变更的 Mod；中断后保留 <code>.lp-part</code> / <code>.lp-state</code> 自动断点续传，大量小文件自动走 <code>LPB1</code> 流式打包消除逐文件握手开销。</li>
+          <li><strong>按需 <code>/32</code> 临时直连 &amp; 「游戏保护」QoS</strong>：
+            <ul>
+              <li>非房主之间互传 <code>&gt;= 20 MiB</code> 大文件时，自动协商临时 <code>/32</code> P2P 直连（徽标显示 <span class="tag ok">临时直连</span>）绕开房主带宽，且<strong>严格禁止大文件回落到 VPS 中继</strong>，空闲 <code>60s</code> 后自动释放。</li>
+              <li>默认开启「<strong>游戏保护</strong>」：结合 <code>InterceptTUN</code> P0 语音优先队列与路径感知限速（LAN 不限速 / P2P 默认 <code>8 MB/s</code> / 经房主转发默认 <code>4 MB/s</code> / 经中继硬顶 <code>1 MB/s</code>），传整合包时不抢占语音和游戏延迟；需要全速拉包时可在队列顶部调整限速或临时关闭。</li>
+            </ul>
+          </li>
+        </ul>
+      </section>
+
+      <!-- 6. Desktop Tray & Shortcuts -->
+      <section id="desktop" class="docs-section">
+        <h2>6. 系统托盘与全局快捷键</h2>
+
+        <h3>三端原生系统托盘（零外部依赖）</h3>
+        <p>
+          桌面端在 Windows（Win32 <code>Shell_NotifyIconW</code>）、macOS（原生菜单栏 <code>NSStatusBar</code>）与 Linux（D-Bus <code>StatusNotifierItem</code>）均内置原生系统托盘：
+        </p>
+        <ul>
+          <li><strong>动态右键菜单</strong>：无需切出游戏窗口即可直接查看当前房间/语音状态、显示主窗口、一键复制 <code>LP1-...</code> 邀请口令、快速闭麦 / 全静音，或彻底退出程序。</li>
+          <li><strong>关闭窗口收进托盘</strong>：在左下角「节点与玩家设置」中勾选「<strong>关闭窗口时直接收进系统托盘</strong>」，点击窗口关闭按钮即可隐藏到托盘后台挂机。</li>
+          <li><strong>活动会话防误关确认</strong>：未开启直接收进托盘时，如果当前正处于房间联机、语音频道或文件传输中，点击关闭按钮会弹出防误关确认，支持一键「收进托盘继续挂机」或安全断开并退出。</li>
+        </ul>
+
+        <h3>桌面端快捷键速查</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>快捷键（Windows / Linux · macOS）</th>
+                <th>功能</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono">Ctrl + M / ⌘ + M</td><td>切换语音闭麦 / 开麦（输入框聚焦时自动忽略防误触）</td></tr>
+              <tr><td class="mono">Ctrl + D / ⌘ + D</td><td>切换语音全静音（同时静音耳机与麦克风）</td></tr>
+              <tr><td class="mono">Ctrl + K / ⌘ + K</td><td>大厅视图聚焦房间搜索框；房间视图打开「上架到共享架」弹窗</td></tr>
+              <tr><td class="mono">Ctrl + , / ⌘ + ,</td><td>打开「节点与玩家设置」弹窗</td></tr>
+              <tr><td class="mono">Esc</td><td>关闭当前打开的弹窗或抽屉</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 7. Telemetry -->
       <section id="telemetry" class="docs-section">
-        <h2>4. 读懂网络体检与遥测指标</h2>
+        <h2>7. 读懂网络体检与遥测指标</h2>
 
         <h3>网络类型徽章（谁最适合当房主？）</h3>
         <div class="table-wrap">
@@ -276,23 +395,23 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
         <ol>
           <li><span class="tag ok">LAN 直连</span>：同路由器/同宿舍局域网直通，通常 &lt; 2 ms。</li>
           <li><span class="tag v6">IPv6 直连</span>：4-over-6 原生公网 IPv6 直连，绕开多层 IPv4 NAT。</li>
-          <li><span class="tag v4">IPv4 打洞</span>：可能附带对称穿透策略后缀，如 <code>· 端口预测</code>、<code>· 生日悖论</code>、<code>· 反对角</code>（原理详解见 <a href="how-it-works.html">穿透原理 Lab</a>）。</li>
+          <li><span class="tag v4">IPv4 打洞</span>：结合 UPnP / NAT-PMP 端口映射、并行 STUN 与对称穿透策略，可能附带后缀如 <code>· 端口预测</code>、<code>· 生日悖论</code>、<code>· 反对角</code>（原理详解见 <a href="how-it-works.html">穿透原理 Lab</a>）。</li>
           <li><span class="tag warn">VPS 中继</span>：P2P 暂未通时由 VPS 转发 WireGuard 密文兜底，同时后台持续探测直连，打通后自动升级。</li>
         </ol>
 
-        <h3>双栈体检、代理 TUN 绕过与事件流</h3>
+        <h3>双栈体检、跨平台代理 TUN 绕过与事件流</h3>
         <ul>
-          <li><strong>双栈诊断卡片 &amp; 代理 TUN 自动绕过</strong>：左侧「网络体检」以 IPv4 / IPv6 卡片直观呈现打洞可行性评级、NAT 类型与环境预检。Windows 下检测到 Clash / Mihomo（如 <code>Meta</code>）等代理 TUN 或 Fake-IP DNS 劫持时，客户端会自动通过物理网卡 <code>IP_UNICAST_IF</code> / <code>IPV6_UNICAST_IF</code> 绕过 TUN，并过滤已废弃（<code>Deprecated</code>）IPv6 地址，无需为了直连手动关闭系统代理。</li>
+          <li><strong>双栈诊断卡片 &amp; 三端代理 TUN 自动绕过</strong>：左侧「网络体检」以 IPv4 / IPv6 卡片直观呈现打洞可行性评级、NAT 类型与环境预检。Windows、macOS 与 Linux 检测到 Clash / Mihomo / sing-box 等代理 TUN 或 Fake-IP DNS 劫持时，客户端会自动绑定真实物理网卡绕过代理 TUN，并过滤已废弃（<code>Deprecated</code>）IPv6 地址，无需为了直连手动关闭系统代理。</li>
           <li><strong>延迟 / 抖动</strong>：格式为 <code>16.4 ms ±1.1</code>，前者为探测 RTT，后者为 RFC 3550 平滑抖动（抖动越低，动作/RTS 游戏越丝滑）。</li>
           <li><strong>实时流量与直连占比</strong>：鼠标悬停在每行速率（如 <code>↑36.8 KB/s ↓22.9 KB/s</code>）上，可查看该节点累计收发字节数与<strong>直连包占比 %</strong>。</li>
           <li><strong>隧道内「测速」按钮</strong>：发送 4 个内置加密 ICMP 探测包（ID <code>0x4C50</code>），即使对方开了 Windows 防火墙拦截系统 ping 也能准确测出端到端隧道延迟、抖动与丢包，结果打印在底部「事件流」。</li>
-          <li><strong>可折叠事件流与脱敏诊断报告</strong>：事件流实时输出 <code>[NET]</code>（代理绕过）、<code>[PROBE]</code>（本机端点）、<code>[PEER]</code>（对端候选）、<code>[PUNCH]</code>（打洞策略）与 <code>[PATH]</code>（路径切换），点击「复制诊断」即可一键导出脱敏排障报告。</li>
+          <li><strong>可折叠事件流与脱敏诊断报告</strong>：事件流实时输出 <code>[NET]</code>（代理绕过 / UPnP）、<code>[PROBE]</code>（本机端点）、<code>[PEER]</code>（对端候选）、<code>[PUNCH]</code>（打洞策略）、<code>[PATH]</code>（路径切换）、<code>[VOICE]</code>（语音容灾）与 <code>[SHORTCUT]</code>（临时直连），点击「复制诊断」即可一键导出脱敏排障报告。</li>
         </ul>
       </section>
 
-      <!-- 5. VPS -->
+      <!-- 8. VPS -->
       <section id="vps" class="docs-section">
-        <h2>5. 自托管 VPS 部署</h2>
+        <h2>8. 自托管 VPS 部署</h2>
         <p>
           LANParty 服务端非常轻量（内存占用通常 &lt; 30 MB，1 核 512 MB 的入门 VPS 即可轻松带几十人开黑）。双栈 VPS 可同时提供 IPv6 Echo 探测与中继；如果只有<strong>纯 IPv4 VPS</strong>（包括海外廉价 VPS）也完全可用——客户端会自动探测本机公网 IPv6 地址并通过信令交换，双栈玩家之间依然直接建立 4-over-6 国内直连。
         </p>
@@ -309,7 +428,7 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
             </thead>
             <tbody>
               <tr><td class="mono">80 / 443</td><td class="mono">TCP</td><td>Caddy 自动申请/续签 Let's Encrypt TLS 证书与 HTTPS / WSS 信令</td></tr>
-              <tr><td class="mono">3478</td><td class="mono">UDP</td><td>主 UDP 加密中继与公网地址探测（Echo 端口 1）</td></tr>
+              <tr><td class="mono">3478</td><td class="mono">UDP</td><td>主 UDP 加密中继、VPS 语音 SFU 与公网地址探测（Echo 端口 1）</td></tr>
               <tr><td class="mono">3479</td><td class="mono">UDP</td><td><strong>推荐放行</strong>：第二 Echo 端口（默认主端口 +1），用于双端口对称 NAT 精确分类</td></tr>
             </tbody>
           </table>
@@ -343,9 +462,9 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
         </div>
       </section>
 
-      <!-- 6. CLI -->
+      <!-- 9. CLI -->
       <section id="cli" class="docs-section">
-        <h2>6. 命令行（CLI）参数速查</h2>
+        <h2>9. 命令行（CLI）参数速查</h2>
 
         <h3>服务端 <code>lanparty-server</code></h3>
         <div class="table-wrap">
@@ -356,14 +475,17 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
             <tbody>
               <tr><td class="mono">-http</td><td class="mono">127.0.0.1:8080</td><td>HTTP / WebSocket 信令监听地址（非回环监听需配置 TLS）</td></tr>
               <tr><td class="mono">-tls-cert / -tls-key</td><td class="mono">-</td><td>PEM 证书链与私钥路径（直接暴露公网 WSS 时使用）</td></tr>
-              <tr><td class="mono">-udp</td><td class="mono">:3478</td><td>主 UDP 加密中继与 Echo 监听地址</td></tr>
+              <tr><td class="mono">-udp</td><td class="mono">:3478</td><td>主 UDP 加密中继、VPS 语音 SFU 与 Echo 监听地址</td></tr>
               <tr><td class="mono">-udp-echo2</td><td class="mono">主端口 +1</td><td>第二 Echo 端口（用于对称 NAT 探测；填 <code>off</code> 关闭）</td></tr>
               <tr><td class="mono">-public-relay</td><td class="mono">-</td><td>向客户端下发的公网中继地址（如 <code>party.example.com:3478</code>）</td></tr>
               <tr><td class="mono">-secret</td><td class="mono">$LANPARTY_SECRET</td><td>群共享密钥（留空则不校验）</td></tr>
               <tr><td class="mono">-max-players</td><td class="mono">16</td><td>单房间最大人数上限</td></tr>
               <tr><td class="mono">-reconnect-grace</td><td class="mono">25s</td><td>断线重连宽限期（期间保留虚拟 IP 与房主房间）</td></tr>
-              <tr><td class="mono">-relay-max-pps</td><td class="mono">2000</td><td>单节点中继发包速率上限（包/秒，0 为不限）</td></tr>
-              <tr><td class="mono">-relay-max-bytes-per-sec</td><td class="mono">4194304</td><td>单节点中继带宽上限（默认 4 MB/s，0 为不限）</td></tr>
+              <tr><td class="mono">-relay-max-pps</td><td class="mono">2000</td><td>单节点游戏隧道中继发包速率上限（包/秒，0 为不限）</td></tr>
+              <tr><td class="mono">-relay-max-bytes-per-sec</td><td class="mono">4194304</td><td>单节点游戏隧道中继带宽上限（默认 4 MB/s，0 为不限）</td></tr>
+              <tr><td class="mono">-voice-max-pps</td><td class="mono">120</td><td>单节点 VPS 语音 SFU 发包速率上限（包/秒，0 为不限）</td></tr>
+              <tr><td class="mono">-voice-max-bytes-per-sec</td><td class="mono">65536</td><td>单节点 VPS 语音 SFU 带宽上限（默认 64 KB/s，0 为不限）</td></tr>
+              <tr><td class="mono">-voice-max-members</td><td class="mono">32</td><td>单个语音频道最大人数上限</td></tr>
               <tr><td class="mono">-version</td><td class="mono">false</td><td>打印构建版本号并退出</td></tr>
             </tbody>
           </table>
@@ -392,23 +514,39 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
         </div>
       </section>
 
-      <!-- 7. FAQ -->
+      <!-- 10. FAQ -->
       <section id="faq" class="docs-section">
-        <h2>7. 常见问题排障 FAQ</h2>
+        <h2>10. 常见问题排障 FAQ</h2>
 
         <details class="faq-item" open>
           <summary>隧道内「测速」通了，但游戏里搜不到房间或连不上房主？</summary>
           <div class="faq-body">
             <p>如果点「测速」能收到 4/4 回包，说明 LANParty 虚拟局域网本身已经 100% 互通。此时请排查游戏侧：</p>
-            <p>1. <strong>Windows 防火墙拦了游戏进程</strong>：检查房主电脑的 Windows Defender 防火墙是否放行了该游戏的「专用网络」入站规则（部分游戏首次启动弹窗点错了「取消」会被拦截）。</p>
+            <p>1. <strong>Windows 防火墙拦了游戏进程</strong>：虽然 LANParty 会自动放行自身虚拟网段规则，但部分游戏首次启动弹窗点错「取消」仍会被拦截。请检查房主电脑 Windows Defender 防火墙是否放行了该游戏的「专用网络」入站规则。</p>
             <p>2. <strong>游戏本身绑定了错误的网卡</strong>：部分老游戏若本机有多个虚拟网卡（如 VPN/虚拟机），可能未绑定 <code>10.10.0.1</code>。临时关闭冲突的代理软件或直接用游戏内「按 IP 直连 <code>10.10.0.1:端口</code>」即可绕过局域网发现。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>语音里看不到具体麦克风名称、切换耳机没反应或没有声音？</summary>
+          <div class="faq-body">
+            <p>1. <strong>设备名显示为空或通用名称</strong>：打开底部语音「设置」点击「<strong>刷新设备</strong>」，允许系统/WebView 的麦克风权限后即可显示真实硬件名称。</p>
+            <p>2. <strong>确认耳机通路</strong>：在下拉框选好输出设备后直接点击「<strong>试听耳机</strong>」听三音提示音；若使用 macOS / Linux WebKit 提示由系统默认音频输出接管，直接在操作系统声音设置中切换默认输出设备即可立即生效。</p>
+            <p>3. <strong>排查麦克风输入</strong>：开启「<strong>本地试麦</strong>」边说话边观察输入电平条，确认未被系统静音或物理静音键锁住，并适当调低自由麦（VAD）灵敏度阈值。</p>
           </div>
         </details>
 
         <details class="faq-item">
           <summary>Windows 启动提示「缺少管理员权限」或「未找到 wintun.dll」？</summary>
           <div class="faq-body">
-            <p>请确认从 <a href="https://www.wintun.net/" target="_blank" rel="noopener">wintun.net</a> 下载的是 <strong>amd64</strong> 架构的 <code>wintun.dll</code>（不要拿错 x86 或 arm64），直接放到 <code>lanparty-gui.exe</code> 同级目录，然后右键选择「以管理员身份运行」。</p>
+            <p>官方发布的安装版 <code>LANParty-Setup-windows-amd64.exe</code> 与便携版 <code>lanparty-gui-windows-amd64.zip</code> 均已内置经校验的 <code>wintun.dll</code> 与 UAC 提权清单。如果你是自行从源码编译，请从 <a href="https://www.wintun.net/" target="_blank" rel="noopener">wintun.net</a> 下载 <strong>amd64</strong> 架构的 <code>wintun.dll</code> 放在 <code>lanparty-gui.exe</code> 同级目录，并以管理员身份运行。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>关闭窗口时怎样收进系统托盘？Linux 托盘不显示怎么办？</summary>
+          <div class="faq-body">
+            <p>在左下角「节点与玩家设置」中开启「<strong>关闭窗口时直接收进系统托盘</strong>」，即可点击关闭按钮直接后台挂机（右键托盘图标可快速闭麦、复制口令或彻底退出）。在 Linux 桌面环境（如 GNOME）下，需要启用系统 AppIndicator / StatusNotifierItem 托盘扩展；若当前桌面不支持托盘，客户端会自动隐藏该开关并优雅降级为最小化窗口挂机。</p>
           </div>
         </details>
 
@@ -423,8 +561,8 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
           <summary>为什么某位玩家一直显示「VPS 中继」没有升到直连？</summary>
           <div class="faq-body">
             <p>1. 先看成员表里的<strong>网络类型</strong>与底部事件流的 <code>[NET] / [PROBE] / [PEER] / [PUNCH]</code> 日志：如果房主和该玩家都没有 IPv6，且双方至少一方是「IPv4 · 随机对称」（如 4G/5G 手机热点或严格公司防火墙），P2P 打洞概率会较低，LANParty 会自动由 VPS 加密中继保证流畅联机。</p>
-            <p>2. 建议检查 VPS 是否同时开放了 <code>3479/udp</code>（第二 Echo 端口）；即便未开放，<code>v0.3.0+</code> 客户端也会自动回退公网 RFC 5389 STUN 完成 NAT 分类，但开放 <code>3479/udp</code> 可让探测更快更稳。</p>
-            <p>3. 如果电脑开着 Clash / Mihomo 等代理 TUN，Windows 客户端 <code>v0.3.0+</code> 已自动绑定物理网卡绕过代理与 Fake-IP DNS；优先让显示「IPv6」或「Cone」的朋友担任房主，直连成功率会大幅提升。</p>
+            <p>2. 建议检查 VPS 是否同时开放了 <code>3479/udp</code>（第二 Echo 端口）；即便未开放，客户端也会并行回退公网 RFC 5389 STUN 完成 NAT 分类，并尝试 UPnP / NAT-PMP 自动映射，开放 <code>3479/udp</code> 可让探测更快更稳。</p>
+            <p>3. 如果电脑开着 Clash / Mihomo / sing-box 等代理 TUN，Windows / macOS / Linux 客户端均已自动绕过代理 TUN 与 Fake-IP DNS；优先让显示「IPv6」或「Cone」的朋友担任房主，直连成功率会大幅提升。</p>
           </div>
         </details>
 
@@ -436,9 +574,9 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
         </details>
 
         <details class="faq-item">
-          <summary>服务端中继会看到我们的游戏数据或密码吗？</summary>
+          <summary>服务端中继会看到我们的游戏数据、语音或文件吗？</summary>
           <div class="faq-body">
-            <p>不会。所有进入虚拟网卡的游戏流量都在客户端本地用 <strong>WireGuard（Noise_IKpsk2 + ChaCha20-Poly1305）</strong> 加密，私钥从未离开过你的电脑。VPS 中继只能看到外层加密 UDP 载荷和目标 PeerID，无法解密任何游戏内容。</p>
+            <p>不会。所有游戏流量与文件传输在客户端本地由 <strong>WireGuard（Noise_IKpsk2 + ChaCha20-Poly1305）</strong> 加密，语音频道则通过 <code>roomcrypto</code>（X25519 + ChaCha20-Poly1305）端到端加密，私钥从未离开过客户端。VPS 即使在兜底中继或语音容灾期间也只能转发外层密文，无法解密任何内容。</p>
           </div>
         </details>
       </section>
@@ -450,6 +588,7 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
       <span>LANParty 使用手册 · 文档随仓库同步更新</span>
       <div class="footer-links">
         <a href="index.html">返回首页</a>
+        <a href="gui-preview.html">界面预览</a>
         <a href="how-it-works.html">穿透原理 Lab</a>
         <a href="https://github.com/ljyloi/lanparty/issues" target="_blank" rel="noopener">反馈问题</a>
         <a href="https://github.com/ljyloi/lanparty" target="_blank" rel="noopener">GitHub</a>
