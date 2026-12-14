@@ -79,8 +79,9 @@ type Config struct {
 }
 
 type pendingPing struct {
-	hub    protocol.VoiceHubMode
-	sentAt time.Time
+	hub              protocol.VoiceHubMode
+	sentAt           time.Time
+	isChallengeReply bool
 }
 
 type hubHealth struct {
@@ -892,8 +893,15 @@ func (e *VoiceEngine) handleVoicePong(payload []byte, _ bool) {
 	}
 
 	badgeToEmit, statusToSig = e.evaluateStateLocked(now, tunnelPath)
+	challengeToEcho := uint64(0)
+	if hub == protocol.VoiceHubVPS && f.Challenge != 0 && !rec.isChallengeReply {
+		challengeToEcho = f.Challenge
+	}
 	e.mu.Unlock()
 
+	if challengeToEcho != 0 {
+		e.sendPingWithChallenge(protocol.VoiceHubVPS, challengeToEcho)
+	}
 	if badgeToEmit != nil && e.cfg.OnRouteChange != nil {
 		e.cfg.OnRouteChange(*badgeToEmit)
 	}
@@ -918,11 +926,6 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 		e.mu.Unlock()
 		return
 	}
-	if fromHost {
-		e.hostHealth.touchAlive(now)
-	} else {
-		e.vpsHealth.touchAlive(now)
-	}
 	e.mu.Unlock()
 
 	plain, err := e.cipher.DecryptVoice(f.ChannelID, f.SenderPeerID, f.Epoch, f.Seq, f.Timestamp, f.Flags, f.Payload)
@@ -942,6 +945,11 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 	)
 
 	e.mu.Lock()
+	if fromHost {
+		e.hostHealth.touchAlive(now)
+	} else {
+		e.vpsHealth.touchAlive(now)
+	}
 	tr := e.getOrCreatePeerLocked(f.SenderPeerID)
 	tr.speaking = speaking
 	tr.lastVoice = now
@@ -1512,6 +1520,10 @@ func (e *VoiceEngine) sendPeriodicPings() {
 }
 
 func (e *VoiceEngine) sendPing(hub protocol.VoiceHubMode) {
+	e.sendPingWithChallenge(hub, 0)
+}
+
+func (e *VoiceEngine) sendPingWithChallenge(hub protocol.VoiceHubMode, challenge uint64) {
 	now := time.Now()
 	nonce := randomUint64()
 
@@ -1524,6 +1536,7 @@ func (e *VoiceEngine) sendPing(hub protocol.VoiceHubMode) {
 	if hub == protocol.VoiceHubHost {
 		// Never transmit secret VPS relay SessionToken in Host SFU pings.
 		frameToken = 0
+		challenge = 0
 	}
 	frame := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
 		IsPong:       false,
@@ -1532,6 +1545,7 @@ func (e *VoiceEngine) sendPing(hub protocol.VoiceHubMode) {
 		SenderPeerID: e.localPeerID,
 		Nonce:        nonce,
 		Timestamp:    now.UnixNano(),
+		Challenge:    challenge,
 	})
 
 	hostConn := e.hostConn
@@ -1547,7 +1561,11 @@ func (e *VoiceEngine) sendPing(hub protocol.VoiceHubMode) {
 		canSend = true
 	}
 	if canSend {
-		e.pendingPings[nonce] = pendingPing{hub: hub, sentAt: now}
+		e.pendingPings[nonce] = pendingPing{
+			hub:              hub,
+			sentAt:           now,
+			isChallengeReply: challenge != 0,
+		}
 	}
 	e.mu.Unlock()
 

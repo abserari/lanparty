@@ -702,8 +702,8 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	s.relay.RegisterVoiceSession(vpsChannelID, peerID, relayToken)
-
+	// Publish client state and relay session, then re-verify channel membership under
+	// s.voice.mu to close the TOCTOU window against concurrent detachSupersededRoomVoiceLocked.
 	client.mu.Lock()
 	client.voiceChannelID = req.ChannelID
 	client.voicePeerID = peerID
@@ -713,6 +713,26 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		client.playerName = playerName
 	}
 	client.mu.Unlock()
+
+	s.relay.RegisterVoiceSession(vpsChannelID, peerID, relayToken)
+
+	s.voice.mu.RLock()
+	curCh, curOK := s.voice.channels[req.ChannelID]
+	stillValid := curOK && curCh.VPSChannelID == vpsChannelID && curCh.Members[peerID] != nil && curCh.Members[peerID].Client == client
+	chRoomID := uint64(0)
+	if stillValid {
+		chRoomID = curCh.RoomID
+	}
+	s.voice.mu.RUnlock()
+	if !stillValid {
+		s.relay.UnregisterVoiceSessionToken(vpsChannelID, peerID, relayToken)
+		client.mu.Lock()
+		if client.voiceChannelID == req.ChannelID && client.voicePeerID == peerID && client.voiceRelayToken == relayToken {
+			client.voiceChannelID = ""
+		}
+		client.mu.Unlock()
+		return
+	}
 
 	_ = client.send(protocol.MsgVoiceJoined, protocol.VoiceJoinedResponse{
 		ChannelID:     req.ChannelID,
@@ -724,7 +744,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		Members:       roster,
 	})
 
-	rosterRecipients := s.roomVoiceRosterRecipients(req.ChannelID, others, peerID)
+	rosterRecipients := s.roomVoiceRosterRecipients(req.ChannelID, chRoomID, others, peerID)
 	if len(rosterRecipients) > 0 {
 		rosterEvt := protocol.VoiceRosterEvent{
 			ChannelID: req.ChannelID,
@@ -746,13 +766,18 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 
 func (s *Server) onVoiceLeave(client *wsClient, _ protocol.Envelope) {
 	// Clean up ONLY voice membership; never kick the client out of their game room.
-	s.leaveVoiceClient(client, false)
+	// Explicit user leave revokes their host-offline survival token.
+	s.leaveVoiceClientWithOptions(client, false, true)
 }
 
 // leaveVoiceClient removes a client from their active voice channel.
 // When hostDisconnecting is true and the client was the host of that room voice channel,
 // host-offline VPS SFU failover is triggered atomically in the same broadcast pass.
 func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
+	s.leaveVoiceClientWithOptions(client, hostDisconnecting, false)
+}
+
+func (s *Server) leaveVoiceClientWithOptions(client *wsClient, hostDisconnecting, revokeSurvival bool) {
 	client.mu.Lock()
 	channelID := client.voiceChannelID
 	peerID := client.voicePeerID
@@ -775,6 +800,7 @@ func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
 	relayAddr := s.advertisedRelayAddr()
 	var (
 		vpsChannelID uint64
+		chRoomID     uint64
 		removed      bool
 		roster       []protocol.VoiceMember
 		route        protocol.VoiceRouteUpdate
@@ -786,11 +812,15 @@ func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
 	ch, ok := s.voice.channels[channelID]
 	if ok {
 		vpsChannelID = ch.VPSChannelID
+		chRoomID = ch.RoomID
 		if entry, found := ch.Members[peerID]; found && (entry.Client == client || entry.Client == nil) {
 			prevRoute := ch.routeSnapshotLocked(relayAddr)
 			wasCoordinator := ch.KeyCoordinator == peerID
 			delete(ch.Members, peerID)
 			delete(ch.DegradedPeers, peerID)
+			if revokeSurvival {
+				delete(ch.SurvivalTokens, peerID)
+			}
 			removed = true
 			if isRoomHost || entry.Member.IsHost && hostDisconnecting {
 				ch.HostOnline = false
@@ -827,7 +857,7 @@ func (s *Server) leaveVoiceClient(client *wsClient, hostDisconnecting bool) {
 		s.relay.UnregisterVoiceSessionToken(vpsChannelID, peerID, voiceToken)
 	}
 
-	rosterRecipients := s.roomVoiceRosterRecipients(channelID, remaining, peerID)
+	rosterRecipients := s.roomVoiceRosterRecipients(channelID, chRoomID, remaining, peerID)
 	if len(rosterRecipients) > 0 {
 		rosterEvt := protocol.VoiceRosterEvent{
 			ChannelID: channelID,
@@ -869,11 +899,13 @@ func (s *Server) onVoiceStateUpdate(client *wsClient, env protocol.Envelope) {
 	}
 
 	var (
-		roster  []protocol.VoiceMember
-		targets []*wsClient
+		roster   []protocol.VoiceMember
+		targets  []*wsClient
+		chRoomID uint64
 	)
 	s.voice.mu.Lock()
 	if ch, ok := s.voice.channels[channelID]; ok {
+		chRoomID = ch.RoomID
 		if entry, found := ch.Members[peerID]; found {
 			entry.Member.Muted = req.Muted
 			entry.Member.Deafened = req.Deafened
@@ -883,7 +915,7 @@ func (s *Server) onVoiceStateUpdate(client *wsClient, env protocol.Envelope) {
 	}
 	s.voice.mu.Unlock()
 
-	rosterRecipients := s.roomVoiceRosterRecipients(channelID, targets, 0)
+	rosterRecipients := s.roomVoiceRosterRecipients(channelID, chRoomID, targets, 0)
 	if len(rosterRecipients) > 0 {
 		evt := protocol.VoiceRosterEvent{
 			ChannelID: channelID,
@@ -1187,11 +1219,11 @@ func (s *Server) finalizeEvictedVoiceMembers(channelID string, oldVPSChannelID u
 	}
 }
 
-func (s *Server) roomVoiceRosterRecipients(channelID string, members []*wsClient, excludePeerID uint64) []*wsClient {
+func (s *Server) roomVoiceRosterRecipients(channelID string, roomID uint64, members []*wsClient, excludePeerID uint64) []*wsClient {
 	if isLobbyChannelID(channelID) {
 		return members
 	}
-	host := s.hub.hostOf(channelID)
+	host := s.hub.hostOfRoom(channelID, roomID)
 	if host == nil {
 		return members
 	}
@@ -1373,7 +1405,7 @@ func (s *Server) onRoomHostOnline(roomCode string, roomID, hostPeerID uint64, ho
 			ChannelID: roomCode,
 			Members:   roster,
 		}
-		for _, cl := range s.roomVoiceRosterRecipients(roomCode, targets, 0) {
+		for _, cl := range s.roomVoiceRosterRecipients(roomCode, roomID, targets, 0) {
 			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
 		}
 	} else if hostClient != nil && len(roster) > 0 {

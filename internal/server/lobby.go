@@ -376,11 +376,15 @@ func validateEndpoints(eps *protocol.Endpoints) error {
 		if err != nil || ap.Port() == 0 {
 			return "", fmt.Errorf("%w: invalid endpoint %q", ErrInvalidInput, raw)
 		}
+		addr := ap.Addr()
+		if addr.IsUnspecified() || addr.IsMulticast() || addr.Is4In6() {
+			return "", fmt.Errorf("%w: disallowed endpoint address %q", ErrInvalidInput, raw)
+		}
 		if !allowAny {
-			if wantV6 && !ap.Addr().Is6() {
+			if wantV6 && !addr.Is6() {
 				return "", fmt.Errorf("%w: expected IPv6 endpoint %q", ErrInvalidInput, raw)
 			}
-			if !wantV6 && !ap.Addr().Is4() {
+			if !wantV6 && !addr.Is4() {
 				return "", fmt.Errorf("%w: expected IPv4 endpoint %q", ErrInvalidInput, raw)
 			}
 		}
@@ -607,6 +611,29 @@ func (l *Lobby) ListRooms(groupSecret string) ([]protocol.RoomSummary, error) {
 		})
 	}
 	return summaries, nil
+}
+
+// HasMemberInRoom reports whether peerID (and optional connID) still belongs to
+// the exact live room instance identified by (roomCode, roomID).
+func (l *Lobby) HasMemberInRoom(roomCode string, roomID, peerID, connID uint64) bool {
+	if roomCode == "" || peerID == 0 {
+		return false
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists || (roomID != 0 && room.ID != roomID) {
+		return false
+	}
+	m, ok := room.Members[peerID]
+	if !ok {
+		return false
+	}
+	if connID != 0 && m.ConnID != connID {
+		return false
+	}
+	return true
 }
 
 // MemberPair returns cloned snapshots of two members if both belong to roomCode.

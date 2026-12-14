@@ -175,4 +175,21 @@ func TestVoiceFrameRoundTripAndClassify(t *testing.T) {
 	if err != nil || gotPong != ping {
 		t.Fatalf("DecodeVoicePingFrame(pong): got=%+v err=%v", gotPong, err)
 	}
+
+	// Challenge-bearing VoicePing/VoicePong round-trip (50 bytes).
+	chal := ping
+	chal.Challenge = 0xDEADBEEFCAFEBABE
+	rawChal := EncodeVoicePingFrame(chal)
+	if len(rawChal) != VoicePingChallengeSize {
+		t.Fatalf("len(rawChal) = %d, want %d", len(rawChal), VoicePingChallengeSize)
+	}
+	gotChal, err := DecodeVoicePingFrame(rawChal)
+	if err != nil || gotChal != chal {
+		t.Fatalf("DecodeVoicePingFrame(challenge): got=%+v err=%v", gotChal, err)
+	}
+
+	// EncodeVoiceFrameInto must return 0 safely if dst is too small.
+	if n := EncodeVoiceFrameInto(make([]byte, VoiceHeaderSize+len(orig.Payload)-1), orig); n != 0 {
+		t.Fatalf("EncodeVoiceFrameInto with short buffer returned %d, want 0", n)
+	}
 }

@@ -58,7 +58,7 @@ func DecodeInvite(input string) (InvitePayload, error) {
 	if s == "" {
 		return InvitePayload{}, errors.New("empty invite code")
 	}
-	if len(s) > maxInviteLength {
+	if len(s) > maxInviteLength+len("lanparty://join/") {
 		return InvitePayload{}, errors.New("invite code is too long")
 	}
 
@@ -71,6 +71,9 @@ func DecodeInvite(input string) (InvitePayload, error) {
 		s = s[len("lanparty://"):]
 	}
 	s = strings.TrimSpace(s)
+	if len(s) > maxInviteLength {
+		return InvitePayload{}, errors.New("invite code is too long")
+	}
 
 	if !strings.HasPrefix(s, InvitePrefix) {
 		return InvitePayload{}, fmt.Errorf("invalid invite code: expected prefix %q", InvitePrefix)

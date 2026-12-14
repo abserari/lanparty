@@ -268,8 +268,8 @@ func (l *Lobby) ShelfItemCount() int {
 	return total
 }
 
-func (s *Server) broadcastShelfSync(roomCode string, evt protocol.ShelfSyncEvent) {
-	for _, cl := range s.hub.membersOf(roomCode, 0) {
+func (s *Server) broadcastShelfSync(roomCode string, roomID uint64, evt protocol.ShelfSyncEvent) {
+	for _, cl := range s.hub.membersOfRoom(roomCode, roomID, 0) {
 		_ = cl.send(protocol.MsgShelfSync, evt)
 	}
 }
@@ -280,7 +280,7 @@ func (s *Server) onShelfPublish(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, _ := client.roomIdentity()
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -290,7 +290,7 @@ func (s *Server) onShelfPublish(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(err), err.Error())
 		return
 	}
-	s.broadcastShelfSync(roomCode, evt)
+	s.broadcastShelfSync(roomCode, roomID, evt)
 }
 
 func (s *Server) onShelfUnpublish(client *wsClient, env protocol.Envelope) {
@@ -299,7 +299,7 @@ func (s *Server) onShelfUnpublish(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, _ := client.roomIdentity()
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -309,7 +309,7 @@ func (s *Server) onShelfUnpublish(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(err), err.Error())
 		return
 	}
-	s.broadcastShelfSync(roomCode, evt)
+	s.broadcastShelfSync(roomCode, roomID, evt)
 }
 
 func (s *Server) onShelfSetPolicy(client *wsClient, env protocol.Envelope) {
@@ -318,7 +318,7 @@ func (s *Server) onShelfSetPolicy(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, _ := client.roomIdentity()
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -328,7 +328,7 @@ func (s *Server) onShelfSetPolicy(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(err), err.Error())
 		return
 	}
-	s.broadcastShelfSync(roomCode, evt)
+	s.broadcastShelfSync(roomCode, roomID, evt)
 }
 
 func (s *Server) onShelfPullRequest(client *wsClient, env protocol.Envelope) {
@@ -337,7 +337,7 @@ func (s *Server) onShelfPullRequest(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, playerName, _ := client.roomIdentity()
+	roomCode, roomID, peerID, playerName, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -368,7 +368,7 @@ func (s *Server) onShelfPullRequest(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	target := s.hub.memberInRoom(roomCode, item.OwnerPeerID)
+	target := s.hub.memberInRoomID(roomCode, roomID, item.OwnerPeerID)
 	if target == nil {
 		_ = client.send(protocol.MsgShelfPullDeny, protocol.ShelfPullDeny{
 			PullID:       req.PullID,
@@ -398,7 +398,7 @@ func (s *Server) onShelfPullGrant(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, virtIP := client.roomIdentity()
+	roomCode, roomID, peerID, _, virtIP := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -430,7 +430,7 @@ func (s *Server) onShelfPullGrant(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrForbidden), "only the shelf item owner can grant a pull")
 		return
 	}
-	target := s.hub.memberInRoom(roomCode, req.TargetPeerID)
+	target := s.hub.memberInRoomID(roomCode, roomID, req.TargetPeerID)
 	if target == nil {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return
@@ -447,7 +447,7 @@ func (s *Server) onShelfPullDeny(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, _ := client.roomIdentity()
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -470,7 +470,7 @@ func (s *Server) onShelfPullDeny(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrForbidden), "only the shelf item owner can deny a pull")
 		return
 	}
-	target := s.hub.memberInRoom(roomCode, req.TargetPeerID)
+	target := s.hub.memberInRoomID(roomCode, roomID, req.TargetPeerID)
 	if target == nil {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return
@@ -486,7 +486,7 @@ func (s *Server) onTransferOffer(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, playerName, _ := client.roomIdentity()
+	roomCode, roomID, peerID, playerName, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -518,7 +518,7 @@ func (s *Server) onTransferOffer(client *wsClient, env protocol.Envelope) {
 		client.sendError("invalid_input", "invalid transfer offer metadata")
 		return
 	}
-	target := s.hub.memberInRoom(roomCode, req.TargetID)
+	target := s.hub.memberInRoomID(roomCode, roomID, req.TargetID)
 	if target == nil {
 		_ = client.send(protocol.MsgTransferReject, protocol.TransferReject{
 			TransferID: req.TransferID,
@@ -546,7 +546,7 @@ func (s *Server) onTransferAccept(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, _ := client.roomIdentity()
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -555,7 +555,7 @@ func (s *Server) onTransferAccept(client *wsClient, env protocol.Envelope) {
 		client.sendError("invalid_input", "invalid target_peer_id")
 		return
 	}
-	target := s.hub.memberInRoom(roomCode, req.TargetID)
+	target := s.hub.memberInRoomID(roomCode, roomID, req.TargetID)
 	if target == nil {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return
@@ -570,7 +570,7 @@ func (s *Server) onTransferReject(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, _ := client.roomIdentity()
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -579,7 +579,7 @@ func (s *Server) onTransferReject(client *wsClient, env protocol.Envelope) {
 		client.sendError("invalid_input", "invalid target_peer_id")
 		return
 	}
-	target := s.hub.memberInRoom(roomCode, req.TargetID)
+	target := s.hub.memberInRoomID(roomCode, roomID, req.TargetID)
 	if target == nil {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return
@@ -594,7 +594,7 @@ func (s *Server) onTransferReady(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, virtIP := client.roomIdentity()
+	roomCode, roomID, peerID, _, virtIP := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -613,7 +613,7 @@ func (s *Server) onTransferReady(client *wsClient, env protocol.Envelope) {
 		client.sendError("invalid_input", "invalid target_peer_id")
 		return
 	}
-	target := s.hub.memberInRoom(roomCode, req.TargetID)
+	target := s.hub.memberInRoomID(roomCode, roomID, req.TargetID)
 	if target == nil {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return
@@ -629,7 +629,7 @@ func (s *Server) onTransferCancel(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, _ := client.roomIdentity()
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -638,7 +638,7 @@ func (s *Server) onTransferCancel(client *wsClient, env protocol.Envelope) {
 		client.sendError("invalid_input", "invalid target_peer_id")
 		return
 	}
-	target := s.hub.memberInRoom(roomCode, req.TargetID)
+	target := s.hub.memberInRoomID(roomCode, roomID, req.TargetID)
 	if target == nil {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return
@@ -653,7 +653,7 @@ func (s *Server) onTransferDone(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, _ := client.roomIdentity()
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -662,7 +662,7 @@ func (s *Server) onTransferDone(client *wsClient, env protocol.Envelope) {
 		client.sendError("invalid_input", "transfer_id and valid target_peer_id are required")
 		return
 	}
-	target := s.hub.memberInRoom(roomCode, req.TargetID)
+	target := s.hub.memberInRoomID(roomCode, roomID, req.TargetID)
 	if target == nil {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return
@@ -679,7 +679,7 @@ func (s *Server) onShortcutRequest(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, _ := client.roomIdentity()
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -690,7 +690,7 @@ func (s *Server) onShortcutRequest(client *wsClient, env protocol.Envelope) {
 	}
 
 	callerMember, targetMember, ok := s.lobby.MemberPair(roomCode, peerID, req.TargetPeerID)
-	if !ok {
+	if !ok || (roomID != 0 && (callerMember.RoomID != roomID || targetMember.RoomID != roomID)) {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return
 	}
@@ -698,11 +698,32 @@ func (s *Server) onShortcutRequest(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrInvalidInput), "shortcuts are only allowed between guests")
 		return
 	}
-	targetClient := s.hub.memberInRoom(roomCode, req.TargetPeerID)
+	targetClient := s.hub.memberInRoomID(roomCode, callerMember.RoomID, req.TargetPeerID)
 	if targetClient == nil {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return
 	}
+
+	now := time.Now()
+	client.mu.Lock()
+	if client.lastShortcutByPeer != nil {
+		if last, ok := client.lastShortcutByPeer[req.TargetPeerID]; ok && now.Sub(last) < wsShortcutMinInterval {
+			client.mu.Unlock()
+			client.sendError("rate_limited", "shortcut request cooldown active")
+			return
+		}
+		if len(client.lastShortcutByPeer) >= 64 {
+			for pid, ts := range client.lastShortcutByPeer {
+				if now.Sub(ts) >= wsShortcutMinInterval {
+					delete(client.lastShortcutByPeer, pid)
+				}
+			}
+		}
+	} else {
+		client.lastShortcutByPeer = make(map[uint64]time.Time)
+	}
+	client.lastShortcutByPeer[req.TargetPeerID] = now
+	client.mu.Unlock()
 
 	relayAddr := s.advertisedRelayAddr()
 	callerInfo := memberToPeerInfo(callerMember, relayAddr)
@@ -729,7 +750,7 @@ func (s *Server) onShortcutTeardown(client *wsClient, env protocol.Envelope) {
 		client.sendError("bad_payload", err.Error())
 		return
 	}
-	roomCode, peerID, _, _ := client.roomIdentity()
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
 	if roomCode == "" || peerID == 0 {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
@@ -738,7 +759,7 @@ func (s *Server) onShortcutTeardown(client *wsClient, env protocol.Envelope) {
 		client.sendError("invalid_input", "invalid target_peer_id")
 		return
 	}
-	targetClient := s.hub.memberInRoom(roomCode, req.TargetPeerID)
+	targetClient := s.hub.memberInRoomID(roomCode, roomID, req.TargetPeerID)
 	if targetClient == nil {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return

@@ -51,6 +51,9 @@ const (
 	// VoicePingFrameSize = Magic(1) + SubType(1) + SessionToken(8) + ChannelID(8) + SenderPeerID(8)
 	// + Nonce(8) + Timestamp(8) = 42 bytes.
 	VoicePingFrameSize = 42
+
+	// VoicePingChallengeSize adds an 8-byte return-routability Challenge cookie (50 bytes total).
+	VoicePingChallengeSize = 50
 )
 
 // Voice frame flag bits.
@@ -254,7 +257,12 @@ func EncodeVoiceFrame(f VoiceFrame) []byte {
 }
 
 // EncodeVoiceFrameInto writes a VoiceFrame into dst (must have len >= VoiceHeaderSize+len(f.Payload)).
+// Returns 0 without writing if dst is too small.
 func EncodeVoiceFrameInto(dst []byte, f VoiceFrame) int {
+	need := VoiceHeaderSize + len(f.Payload)
+	if len(dst) < need {
+		return 0
+	}
 	dst[0] = CustomMagic
 	dst[1] = FrameVoiceData
 	binary.BigEndian.PutUint64(dst[2:10], f.SessionToken)
@@ -265,7 +273,7 @@ func EncodeVoiceFrameInto(dst []byte, f VoiceFrame) int {
 	binary.BigEndian.PutUint32(dst[30:34], f.Timestamp)
 	binary.BigEndian.PutUint16(dst[34:36], f.Flags)
 	copy(dst[VoiceHeaderSize:], f.Payload)
-	return VoiceHeaderSize + len(f.Payload)
+	return need
 }
 
 // DecodeVoiceFrame parses a VoiceFrame from raw UDP bytes.
@@ -293,7 +301,8 @@ func DecodeVoiceFrame(b []byte) (VoiceFrame, error) {
 }
 
 // VoicePingFrame is a lightweight heartbeat/RTT probe exchanged with the active voice SFU
-// (Host SFU or VPS SFU) to detect host disconnect within ~1.5s and measure voice RTT.
+// (Host SFU or VPS SFU) to detect host disconnect within ~1.5s, measure voice RTT,
+// and prove UDP source return-routability via an optional 64-bit Challenge cookie.
 type VoicePingFrame struct {
 	IsPong       bool
 	SessionToken uint64
@@ -301,11 +310,16 @@ type VoicePingFrame struct {
 	SenderPeerID uint64
 	Nonce        uint64
 	Timestamp    int64
+	Challenge    uint64
 }
 
 // EncodeVoicePingFrame encodes a VoicePing or VoicePong frame.
 func EncodeVoicePingFrame(f VoicePingFrame) []byte {
-	out := make([]byte, VoicePingFrameSize)
+	size := VoicePingFrameSize
+	if f.Challenge != 0 {
+		size = VoicePingChallengeSize
+	}
+	out := make([]byte, size)
 	out[0] = CustomMagic
 	if f.IsPong {
 		out[1] = FrameVoicePong
@@ -317,6 +331,9 @@ func EncodeVoicePingFrame(f VoicePingFrame) []byte {
 	binary.BigEndian.PutUint64(out[18:26], f.SenderPeerID)
 	binary.BigEndian.PutUint64(out[26:34], f.Nonce)
 	binary.BigEndian.PutUint64(out[34:42], uint64(f.Timestamp))
+	if f.Challenge != 0 {
+		binary.BigEndian.PutUint64(out[42:50], f.Challenge)
+	}
 	return out
 }
 
@@ -337,6 +354,10 @@ func DecodeVoicePingFrame(b []byte) (VoicePingFrame, error) {
 	default:
 		return VoicePingFrame{}, ErrInvalidSubType
 	}
+	var challenge uint64
+	if len(b) >= VoicePingChallengeSize {
+		challenge = binary.BigEndian.Uint64(b[42:50])
+	}
 	return VoicePingFrame{
 		IsPong:       isPong,
 		SessionToken: binary.BigEndian.Uint64(b[2:10]),
@@ -344,5 +365,6 @@ func DecodeVoicePingFrame(b []byte) (VoicePingFrame, error) {
 		SenderPeerID: binary.BigEndian.Uint64(b[18:26]),
 		Nonce:        binary.BigEndian.Uint64(b[26:34]),
 		Timestamp:    int64(binary.BigEndian.Uint64(b[34:42])),
+		Challenge:    challenge,
 	}, nil
 }
