@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 
@@ -50,7 +51,7 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 			Scope:     netlink.SCOPE_LINK,
 			Priority:  cfg.Metric,
 		}); err != nil {
-			return fmt.Errorf("add discovery route %s: %w", prefix, err)
+			log.Printf("[netcfg/linux] warning: add discovery route %s failed: %v", prefix, err)
 		}
 	}
 	// Check again before reporting readiness in case a competing link came up during setup.

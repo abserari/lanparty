@@ -346,7 +346,9 @@ func (s *Server) Close() error {
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 	if ln != nil {
 		_ = ln.Close()
@@ -482,8 +484,12 @@ func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
+const serverIdleWriteTimeout = 30 * time.Second
+
 type activityWriter struct {
 	dst             io.Writer
+	rc              *http.ResponseController
+	idleTimeout     time.Duration
 	wireTotal       int64
 	logicalTotal    int64
 	wireWritten     int64
@@ -492,6 +498,9 @@ type activityWriter struct {
 }
 
 func (a *activityWriter) Write(p []byte) (int, error) {
+	if a.rc != nil && a.idleTimeout > 0 {
+		_ = a.rc.SetWriteDeadline(time.Now().Add(a.idleTimeout))
+	}
 	n, err := a.dst.Write(p)
 	if n > 0 && a.onBytes != nil {
 		a.wireWritten += int64(n)
@@ -515,7 +524,7 @@ func (s *Server) handleChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(serverRequestTimeout))
+	_ = rc.SetWriteDeadline(time.Now().Add(serverIdleWriteTimeout))
 
 	g, key, _, _, ok := s.authenticate(r)
 	if !ok {
@@ -580,6 +589,8 @@ func (s *Server) handleChunk(w http.ResponseWriter, r *http.Request) {
 	}
 	aw := &activityWriter{
 		dst:          w,
+		rc:           rc,
+		idleTimeout:  serverIdleWriteTimeout,
 		wireTotal:    int64(len(payload)),
 		logicalTotal: int64(len(data)),
 		onBytes: func(delta int64) {
@@ -601,7 +612,7 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
-	_ = rc.SetWriteDeadline(time.Now().Add(serverRequestTimeout))
+	_ = rc.SetWriteDeadline(time.Now().Add(serverIdleWriteTimeout))
 
 	g, key, _, _, ok := s.authenticate(r)
 	if !ok {
@@ -691,7 +702,12 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 
-	lw := s.uploadLimiter.WrapWriter(r.Context(), w)
+	bw := &activityWriter{
+		dst:         w,
+		rc:          rc,
+		idleTimeout: serverIdleWriteTimeout,
+	}
+	lw := s.uploadLimiter.WrapWriter(r.Context(), bw)
 	for _, item := range preloaded {
 		if _, err := WriteBundleEntry(lw, uint32(item.idx), item.data, item.compressible); err != nil {
 			return

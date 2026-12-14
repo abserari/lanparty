@@ -304,6 +304,9 @@ func PolicyForRoute(route RouteKind, gameProtect bool) PathPolicy {
 
 // RouteFromPathKind maps a MagicBind PathKind and routing context into a transfer RouteKind.
 func RouteFromPathKind(kind netstack.PathKind, isShortcut bool, viaHostForward bool) RouteKind {
+	if kind == netstack.PathRelay {
+		return RouteVPSRelay
+	}
 	if viaHostForward {
 		return RouteHostForward
 	}
@@ -315,8 +318,6 @@ func RouteFromPathKind(kind netstack.PathKind, isShortcut bool, viaHostForward b
 		return RouteLAN
 	case netstack.PathIPv6Direct, netstack.PathIPv4Direct:
 		return RouteDirectP2P
-	case netstack.PathRelay:
-		return RouteVPSRelay
 	default:
 		return RouteHostForward
 	}

@@ -356,16 +356,30 @@ func (m *Manager) HandleShortcutSync(evt protocol.ShortcutSyncEvent) {
 	probeCh = entry.probeCh
 	m.mu.Unlock()
 
-	// Strict No-Relay Guardrail: atomically register in MagicBind with noRelay=true so
-	// the peer is never visible with VPS Relay enabled.
-	// Do NOT call Engine.AddOrUpdatePeer here; wait for direct path confirmation.
-	if ab, ok := m.bind.(interface {
-		RegisterPeerWithNoRelay(peerID uint64, wgPubKey string, candidates []string, noRelay bool)
-	}); ok {
-		ab.RegisterPeerWithNoRelay(p.PeerID, p.WGPubKey, p.Candidates, true)
-	} else {
-		m.bind.RegisterPeer(p.PeerID, p.WGPubKey, p.Candidates)
-		m.bind.SetPeerNoRelay(p.PeerID, true)
+	// Serialize bind registration under opMu and re-verify entry liveness so concurrent
+	// Close()/unmountEntry() cannot be raced and leave a zombie peer registered in MagicBind.
+	m.opMu.Lock()
+	m.mu.Lock()
+	live, okLive := m.entries[p.PeerID]
+	stillLive := okLive && live.gen == gen && !live.tornDown && !m.closed
+	m.mu.Unlock()
+	if stillLive {
+		// Strict No-Relay Guardrail: atomically register in MagicBind with noRelay=true so
+		// the peer is never visible with VPS Relay enabled.
+		// Do NOT call Engine.AddOrUpdatePeer here; wait for direct path confirmation.
+		if ab, ok := m.bind.(interface {
+			RegisterPeerWithNoRelay(peerID uint64, wgPubKey string, candidates []string, noRelay bool)
+		}); ok {
+			ab.RegisterPeerWithNoRelay(p.PeerID, p.WGPubKey, p.Candidates, true)
+		} else {
+			m.bind.RegisterPeer(p.PeerID, p.WGPubKey, p.Candidates)
+			m.bind.SetPeerNoRelay(p.PeerID, true)
+		}
+	}
+	m.opMu.Unlock()
+
+	if !stillLive {
+		return
 	}
 
 	signalProbe(probeCh)
@@ -412,8 +426,8 @@ func (m *Manager) HandlePunchStart(evt protocol.PunchStartEvent) bool {
 
 // HandlePathChange reacts to live MagicBind path transitions for shortcut peers.
 //   - If a probing shortcut confirms a direct path, mounts /32 immediately.
-//   - If an active shortcut loses direct connectivity (!NewKind.IsDirect()), immediately
-//     unmounts /32 from WireGuard Engine and removes it from MagicBind so traffic falls
+//   - If an active (or currently mounting) shortcut loses direct connectivity (!NewKind.IsDirect()),
+//     immediately unmounts /32 from WireGuard Engine and removes it from MagicBind so traffic falls
 //     back cleanly to Host forwarding without ever touching VPS Relay.
 func (m *Manager) HandlePathChange(evt netstack.PathChangeEvent) {
 	if evt.PeerID == 0 {
@@ -428,10 +442,14 @@ func (m *Manager) HandlePathChange(evt netstack.PathChangeEvent) {
 	}
 	gen := entry.gen
 	state := entry.state
+	mounting := entry.mounting
 	probeCh := entry.probeCh
 	if evt.NewKind.IsDirect() {
 		entry.pathKind = evt.NewKind
 		entry.rtt = evt.RTT
+	} else if mounting {
+		// Mark tornDown immediately so an in-flight tryCompleteProbe rolls back instead of committing.
+		entry.tornDown = true
 	}
 	m.mu.Unlock()
 
@@ -603,6 +621,9 @@ func (m *Manager) Close() error {
 	m.cancel()
 	<-m.reapDone
 
+	// Serialize cleanup with any in-flight tryCompleteProbe / HandleShortcutSync so
+	// Engine/Bind mutations never race with agent shutdown.
+	m.opMu.Lock()
 	for _, it := range items {
 		if it.cancelWatch != nil {
 			it.cancelWatch()
@@ -620,6 +641,7 @@ func (m *Manager) Close() error {
 			m.bind.RemovePeer(it.peerID)
 		}
 	}
+	m.opMu.Unlock()
 	return nil
 }
 
@@ -722,6 +744,11 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 		SkipBroadcastFanout: true,
 	})
 
+	// Re-verify the direct path is still active after mounting so a concurrent path drop
+	// during AddOrUpdatePeer cannot strand a dead /32 peer with noRelay=true.
+	freshCand := m.bind.PeerPath(peerID)
+	pathStillDirect := freshCand != nil && freshCand.Kind.IsDirect()
+
 	var (
 		cb   func(ShortcutInfo, bool)
 		info ShortcutInfo
@@ -749,10 +776,20 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 		return false, netstack.PathUnknown, true
 	}
 
-	if !sameEntry || cur.tornDown || m.closed {
+	if !sameEntry || cur.tornDown || m.closed || !pathStillDirect {
+		if sameEntry {
+			cur.mounting = false
+			cur.tornDown = true
+			if cur.cancelWatch != nil {
+				cur.cancelWatch()
+				cur.cancelWatch = nil
+			}
+			delete(m.entries, peerID)
+			signalProbe(cur.probeCh)
+		}
 		newerExists := stillExists && cur.gen != gen
 		m.mu.Unlock()
-		// Entry was torn down concurrently while mounting; roll back only if no newer generation replaced it.
+		// Entry was torn down or path dropped concurrently while mounting; roll back cleanly.
 		if !newerExists {
 			_ = m.engine.RemovePeer(peer.WGPubKey)
 			m.bind.RemovePeer(peerID)
@@ -763,8 +800,8 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 	cur.mounting = false
 	cur.mounted = true
 	cur.state = StateDirectActive
-	cur.pathKind = cand.Kind
-	cur.rtt = cand.RTT
+	cur.pathKind = freshCand.Kind
+	cur.rtt = freshCand.RTT
 	cur.lastUsed = time.Now()
 	if cur.cancelWatch != nil {
 		cur.cancelWatch()
@@ -778,7 +815,7 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 	if cb != nil {
 		cb(info, true)
 	}
-	return true, cand.Kind, true
+	return true, freshCand.Kind, true
 }
 
 func (m *Manager) releaseWaiter(peerID, gen uint64) {

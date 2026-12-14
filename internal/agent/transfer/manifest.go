@@ -159,8 +159,11 @@ func BuildManifest(ctx context.Context, transferID, localPath string, chunkSize 
 		if p == absPath {
 			return nil
 		}
-		// Skip symlinks and non-regular files (e.g., named pipes, sockets, devices).
-		if d.Type()&os.ModeSymlink != 0 {
+		// Skip symlinks and irregular entries (including Windows NTFS directory junctions).
+		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if d.IsDir() {

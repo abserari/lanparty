@@ -86,76 +86,78 @@ void lpDarwinTrayStart(
     const char *deafenLabel, int deafenEnabled,
     const char *quitLabel
 ) {
-    // Copy all C inputs synchronously before dispatching onto the main queue.
-    NSData *iconData = (iconBytes != NULL && iconLen > 0)
-        ? [NSData dataWithBytes:iconBytes length:(NSUInteger)iconLen]
-        : nil;
-    NSString *nsTooltip = lpNSString(tooltip);
-    NSString *nsStatus = lpNSString(statusLabel);
-    NSString *nsShow = lpNSString(showLabel);
-    NSString *nsCopy = lpNSString(copyLabel);
-    NSString *nsMute = lpNSString(muteLabel);
-    NSString *nsDeaf = lpNSString(deafenLabel);
-    NSString *nsQuit = lpNSString(quitLabel);
-    BOOL bCopy = copyEnabled != 0;
-    BOOL bMute = muteEnabled != 0;
-    BOOL bDeaf = deafenEnabled != 0;
+    @autoreleasepool {
+        // Copy all C inputs synchronously before dispatching onto the main queue.
+        NSData *iconData = (iconBytes != NULL && iconLen > 0)
+            ? [NSData dataWithBytes:iconBytes length:(NSUInteger)iconLen]
+            : nil;
+        NSString *nsTooltip = lpNSString(tooltip);
+        NSString *nsStatus = lpNSString(statusLabel);
+        NSString *nsShow = lpNSString(showLabel);
+        NSString *nsCopy = lpNSString(copyLabel);
+        NSString *nsMute = lpNSString(muteLabel);
+        NSString *nsDeaf = lpNSString(deafenLabel);
+        NSString *nsQuit = lpNSString(quitLabel);
+        BOOL bCopy = copyEnabled != 0;
+        BOOL bMute = muteEnabled != 0;
+        BOOL bDeaf = deafenEnabled != 0;
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gStatusItem != nil) {
-            lpApplyMenuState(nsTooltip, nsStatus, nsShow, nsCopy, bCopy, nsMute, bMute, nsDeaf, bDeaf, nsQuit);
-            return;
-        }
-        gTarget = [[LPTrayTarget alloc] init];
-        gStatusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-        if (gStatusItem.button != nil) {
-            if (iconData != nil) {
-                NSImage *img = [[NSImage alloc] initWithData:iconData];
-                if (img != nil) {
-                    [img setSize:NSMakeSize(18, 18)];
-                    gStatusItem.button.image = img;
-                }
-            } else {
-                gStatusItem.button.title = @"LP";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gStatusItem != nil) {
+                lpApplyMenuState(nsTooltip, nsStatus, nsShow, nsCopy, bCopy, nsMute, bMute, nsDeaf, bDeaf, nsQuit);
+                return;
             }
-            gStatusItem.button.toolTip = nsTooltip;
-        }
+            gTarget = [[LPTrayTarget alloc] init];
+            gStatusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+            if (gStatusItem.button != nil) {
+                if (iconData != nil) {
+                    NSImage *img = [[NSImage alloc] initWithData:iconData];
+                    if (img != nil) {
+                        [img setSize:NSMakeSize(18, 18)];
+                        gStatusItem.button.image = img;
+                    }
+                } else {
+                    gStatusItem.button.title = @"LP";
+                }
+                gStatusItem.button.toolTip = nsTooltip;
+            }
 
-        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"LANParty"];
-        [menu setAutoenablesItems:NO];
+            NSMenu *menu = [[NSMenu alloc] initWithTitle:@"LANParty"];
+            [menu setAutoenablesItems:NO];
 
-        gItemStatus = [[NSMenuItem alloc] initWithTitle:nsStatus action:nil keyEquivalent:@""];
-        gItemStatus.enabled = NO;
-        [menu addItem:gItemStatus];
-        [menu addItem:[NSMenuItem separatorItem]];
+            gItemStatus = [[NSMenuItem alloc] initWithTitle:nsStatus action:nil keyEquivalent:@""];
+            gItemStatus.enabled = NO;
+            [menu addItem:gItemStatus];
+            [menu addItem:[NSMenuItem separatorItem]];
 
-        gItemShow = [[NSMenuItem alloc] initWithTitle:nsShow action:@selector(onShow:) keyEquivalent:@""];
-        gItemShow.target = gTarget;
-        [menu addItem:gItemShow];
+            gItemShow = [[NSMenuItem alloc] initWithTitle:nsShow action:@selector(onShow:) keyEquivalent:@""];
+            gItemShow.target = gTarget;
+            [menu addItem:gItemShow];
 
-        gItemCopy = [[NSMenuItem alloc] initWithTitle:nsCopy action:@selector(onCopy:) keyEquivalent:@""];
-        gItemCopy.target = gTarget;
-        [menu addItem:gItemCopy];
+            gItemCopy = [[NSMenuItem alloc] initWithTitle:nsCopy action:@selector(onCopy:) keyEquivalent:@""];
+            gItemCopy.target = gTarget;
+            [menu addItem:gItemCopy];
 
-        [menu addItem:[NSMenuItem separatorItem]];
+            [menu addItem:[NSMenuItem separatorItem]];
 
-        gItemMute = [[NSMenuItem alloc] initWithTitle:nsMute action:@selector(onMute:) keyEquivalent:@""];
-        gItemMute.target = gTarget;
-        [menu addItem:gItemMute];
+            gItemMute = [[NSMenuItem alloc] initWithTitle:nsMute action:@selector(onMute:) keyEquivalent:@""];
+            gItemMute.target = gTarget;
+            [menu addItem:gItemMute];
 
-        gItemDeafen = [[NSMenuItem alloc] initWithTitle:nsDeaf action:@selector(onDeafen:) keyEquivalent:@""];
-        gItemDeafen.target = gTarget;
-        [menu addItem:gItemDeafen];
+            gItemDeafen = [[NSMenuItem alloc] initWithTitle:nsDeaf action:@selector(onDeafen:) keyEquivalent:@""];
+            gItemDeafen.target = gTarget;
+            [menu addItem:gItemDeafen];
 
-        [menu addItem:[NSMenuItem separatorItem]];
+            [menu addItem:[NSMenuItem separatorItem]];
 
-        gItemQuit = [[NSMenuItem alloc] initWithTitle:nsQuit action:@selector(onQuit:) keyEquivalent:@""];
-        gItemQuit.target = gTarget;
-        [menu addItem:gItemQuit];
+            gItemQuit = [[NSMenuItem alloc] initWithTitle:nsQuit action:@selector(onQuit:) keyEquivalent:@""];
+            gItemQuit.target = gTarget;
+            [menu addItem:gItemQuit];
 
-        gStatusItem.menu = menu;
-        lpApplyMenuState(nsTooltip, nsStatus, nsShow, nsCopy, bCopy, nsMute, bMute, nsDeaf, bDeaf, nsQuit);
-    });
+            gStatusItem.menu = menu;
+            lpApplyMenuState(nsTooltip, nsStatus, nsShow, nsCopy, bCopy, nsMute, bMute, nsDeaf, bDeaf, nsQuit);
+        });
+    }
 }
 
 void lpDarwinTrayUpdate(
@@ -167,20 +169,22 @@ void lpDarwinTrayUpdate(
     const char *deafenLabel, int deafenEnabled,
     const char *quitLabel
 ) {
-    NSString *nsTooltip = lpNSString(tooltip);
-    NSString *nsStatus = lpNSString(statusLabel);
-    NSString *nsShow = lpNSString(showLabel);
-    NSString *nsCopy = lpNSString(copyLabel);
-    NSString *nsMute = lpNSString(muteLabel);
-    NSString *nsDeaf = lpNSString(deafenLabel);
-    NSString *nsQuit = lpNSString(quitLabel);
-    BOOL bCopy = copyEnabled != 0;
-    BOOL bMute = muteEnabled != 0;
-    BOOL bDeaf = deafenEnabled != 0;
+    @autoreleasepool {
+        NSString *nsTooltip = lpNSString(tooltip);
+        NSString *nsStatus = lpNSString(statusLabel);
+        NSString *nsShow = lpNSString(showLabel);
+        NSString *nsCopy = lpNSString(copyLabel);
+        NSString *nsMute = lpNSString(muteLabel);
+        NSString *nsDeaf = lpNSString(deafenLabel);
+        NSString *nsQuit = lpNSString(quitLabel);
+        BOOL bCopy = copyEnabled != 0;
+        BOOL bMute = muteEnabled != 0;
+        BOOL bDeaf = deafenEnabled != 0;
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        lpApplyMenuState(nsTooltip, nsStatus, nsShow, nsCopy, bCopy, nsMute, bMute, nsDeaf, bDeaf, nsQuit);
-    });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            lpApplyMenuState(nsTooltip, nsStatus, nsShow, nsCopy, bCopy, nsMute, bMute, nsDeaf, bDeaf, nsQuit);
+        });
+    }
 }
 
 void lpDarwinTrayStop(void) {

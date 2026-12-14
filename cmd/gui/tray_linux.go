@@ -421,7 +421,7 @@ func (m *linuxMenuObject) GetProperty(id int32, name string) (dbus.Variant, *dbu
 	if v, ok := props[name]; ok {
 		return v, nil
 	}
-	return dbus.Variant{}, nil
+	return dbus.Variant{}, dbus.NewError("org.freedesktop.DBus.Error.InvalidArgs", []any{fmt.Sprintf("unknown menu property %q", name)})
 }
 
 func (m *linuxMenuObject) Event(id int32, eventID string, data dbus.Variant, timestamp uint32) *dbus.Error {
@@ -465,7 +465,7 @@ func (p *linuxMenuProps) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
 	if v, ok := all[prop]; ok {
 		return v, nil
 	}
-	return dbus.Variant{}, nil
+	return dbus.Variant{}, dbus.NewError("org.freedesktop.DBus.Error.InvalidArgs", []any{fmt.Sprintf("unknown property %q", prop)})
 }
 
 func (p *linuxMenuProps) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {

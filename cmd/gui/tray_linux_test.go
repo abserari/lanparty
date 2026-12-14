@@ -43,4 +43,18 @@ func TestLinuxSNIPropertiesAndUnknownPropertyNoPanic(t *testing.T) {
 	} else if err.Name != "org.freedesktop.DBus.Error.InvalidArgs" {
 		t.Fatalf("unexpected D-Bus error name: %q", err.Name)
 	}
+
+	menuObj := &linuxMenuObject{tray: tr}
+	if _, err := menuObj.GetProperty(linuxMenuIDShow, "unknown-prop"); err == nil {
+		t.Fatal("expected error for unknown menu item property, got nil")
+	} else if err.Name != "org.freedesktop.DBus.Error.InvalidArgs" {
+		t.Fatalf("unexpected menu GetProperty error name: %q", err.Name)
+	}
+
+	menuProps := &linuxMenuProps{}
+	if _, err := menuProps.Get(menuInterface, "UnknownProp"); err == nil {
+		t.Fatal("expected error for unknown menu property, got nil")
+	} else if err.Name != "org.freedesktop.DBus.Error.InvalidArgs" {
+		t.Fatalf("unexpected menuProps Get error name: %q", err.Name)
+	}
 }

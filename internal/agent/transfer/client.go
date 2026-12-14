@@ -667,9 +667,9 @@ func (c *Client) pullLargeFile(
 	// Case 2: If no valid resume state exists, check existing completed targetPath for full
 	// skip or chunk-level incremental seeding into .lp-part.
 	if !resumedFromState {
-		if st, err := os.Lstat(targetPath); err == nil && st.Mode().IsRegular() && st.Size() == entry.Size {
+		if st, err := os.Lstat(targetPath); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
 			matched, allMatch := checkExistingFileChunks(targetPath, entry.Chunks)
-			if allMatch && localFileMatchesSHA256(targetPath, entry.Size, entry.SHA256) {
+			if allMatch && st.Size() == entry.Size && localFileMatchesSHA256(targetPath, entry.Size, entry.SHA256) {
 				tracker.addSkippedChunks(chunkCount, entry.Size)
 				tracker.skippedFiles.Add(1)
 				tracker.addCompletedFile()
@@ -1329,7 +1329,7 @@ func writeFileAtomically(targetPath string, data []byte, mode os.FileMode, mtime
 	if err := rejectIfSymlink(tmpPath); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}
@@ -1351,6 +1351,8 @@ func writeFileAtomically(targetPath string, data []byte, mode os.FileMode, mtime
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	// Ensure an existing read-only target file can be replaced cleanly on Windows.
+	_ = os.Chmod(targetPath, 0o644)
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("rename temp file: %w", err)
